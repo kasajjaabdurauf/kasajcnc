@@ -423,6 +423,152 @@ export const SAMPLE_FIXTURES: SampleFixture[] = [
       return { width: w, height: h, data: d };
     },
   },
+  {
+    id: 'leaf-botanical-fretwork',
+    name: 'Leaf Botanical Fretwork',
+    subtitle: 'Framed curved botanical leaves (Organic Curve) · 520×520',
+    width: 520,
+    height: 520,
+    buildBuffer: () => {
+      const w = 520;
+      const h = 520;
+      const d = createWhiteCanvas(w, h);
+      const plateInk = [18, 22, 28] as const;
+
+      // Solid dark fretwork panel inside crisp white outer margin (28px margin)
+      fillRect(d, w, h, 28, 28, w - 56, h - 56, ...plateInk);
+
+      // Carve 2x2 symmetric curved botanical leaf cutouts in the 4 quadrants
+      const leaves: Array<{ cx: number; cy: number; angle: number }> = [
+        { cx: 158, cy: 158, angle: -Math.PI * 0.25 },
+        { cx: 362, cy: 158, angle: Math.PI * 0.25 },
+        { cx: 158, cy: 362, angle: -Math.PI * 0.75 },
+        { cx: 362, cy: 362, angle: Math.PI * 0.75 },
+      ];
+
+      const halfLen = 84;
+      const halfWidth = 38;
+      for (const leaf of leaves) {
+        const cosA = Math.cos(leaf.angle);
+        const sinA = Math.sin(leaf.angle);
+        for (let y = Math.floor(leaf.cy - 105); y <= Math.ceil(leaf.cy + 105); y++) {
+          for (let x = Math.floor(leaf.cx - 105); x <= Math.ceil(leaf.cx + 105); x++) {
+            const dx = x - leaf.cx;
+            const dy = y - leaf.cy;
+            const u = dx * cosA + dy * sinA;
+            const v = -dx * sinA + dy * cosA;
+            if (Math.abs(u) <= halfLen) {
+              const t = u / halfLen;
+              const midCurve = 7 * Math.sin(t * Math.PI * 0.5);
+              const envelope = halfWidth * Math.pow(Math.max(0, 1 - t * t), 0.78);
+              if (Math.abs(v - midCurve) <= envelope) {
+                setPixel(d, w, h, x, y, 255, 255, 255);
+              }
+            }
+          }
+        }
+      }
+
+      return { width: w, height: h, data: d };
+    },
+  },
+  {
+    id: 'barware-3d-relief',
+    name: 'Custom Barware 3D Relief',
+    subtitle: '3D shaded render & soft gradient normalization · 560×380',
+    width: 560,
+    height: 380,
+    buildBuffer: () => {
+      const w = 560;
+      const h = 380;
+      const d = new Uint8ClampedArray(w * h * 4);
+
+      // Directional 3D studio lighting ramp + soft ambient vignette across background
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const ramp = 248 - (x / w) * 62 - (y / h) * 44;
+          const idx = (y * w + x) * 4;
+          const v = Math.max(130, Math.min(252, Math.round(ramp)));
+          d[idx] = v;
+          d[idx + 1] = v;
+          d[idx + 2] = Math.min(255, v + 3);
+          d[idx + 3] = 255;
+        }
+      }
+
+      // Apply soft drop shadow & beveled 3D recessed dark barware plate + coupe silhouette
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (y * w + x) * 4;
+          const bg = d[idx];
+
+          // Tray outer plate (36..524, 34..346)
+          const inTray = x >= 36 && x <= 524 && y >= 34 && y <= 346;
+          // Soft 18px ambient drop shadow offset (+10, +12)
+          const shadowDistX = Math.max(0, 46 - x, x - 534);
+          const shadowDistY = Math.max(0, 46 - y, y - 358);
+          const shadowDist = Math.hypot(shadowDistX, shadowDistY);
+          if (!inTray && shadowDist < 20) {
+            const shadowWeight = (1 - shadowDist / 20) * 0.24;
+            const sv = Math.round(bg * (1 - shadowWeight));
+            d[idx] = sv;
+            d[idx + 1] = sv;
+            d[idx + 2] = sv;
+          }
+
+          if (inTray) {
+            const edgeDist = Math.min(x - 36, 524 - x, y - 34, 346 - y);
+            // Smooth 3D lighting across the milled dark walnut tray face
+            const specular = 28 * (1 - (x / w) * 0.7 - (y / h) * 0.3);
+            const trayVal = Math.max(18, Math.round(36 + specular + (edgeDist < 6 ? (6 - edgeDist) * 4 : 0)));
+            d[idx] = trayVal;
+            d[idx + 1] = trayVal;
+            d[idx + 2] = trayVal;
+          }
+        }
+      }
+
+      // Carve uniform bright barware pockets (coupe glass silhouette + circular coaster + stirrer slot)
+      const carveLight = (x: number, y: number, depth = 1) => {
+        if (x < 0 || x >= w || y < 0 || y >= h) return;
+        const idx = (y * w + x) * 4;
+        const localLight = 232 - (x / w) * 45 - (y / h) * 32;
+        const val = Math.round(localLight * depth);
+        d[idx] = val;
+        d[idx + 1] = val;
+        d[idx + 2] = val;
+      };
+
+      // Left pocket: Circular coaster recess
+      for (let y = 110; y <= 270; y++) {
+        for (let x = 76; x <= 236; x++) {
+          const r = Math.hypot(x - 156, y - 190);
+          if (r <= 68) carveLight(x, y);
+        }
+      }
+
+      // Center pocket: Curved cocktail coupe bowl + stem + base
+      for (let y = 76; y <= 304; y++) {
+        for (let x = 250; x <= 410; x++) {
+          const cx = 330;
+          const inBowl = y >= 86 && y <= 178 && Math.abs(x - cx) <= 68 * Math.sqrt(Math.max(0, 1 - Math.pow((y - 86) / 96, 1.4)));
+          const inStem = y > 175 && y <= 272 && Math.abs(x - cx) <= 9;
+          const inBase = y > 268 && y <= 292 && Math.abs(x - cx) <= 44 * Math.sqrt(Math.max(0, 1 - Math.pow((292 - y) / 28, 2)));
+          if (inBowl || inStem || inBase) carveLight(x, y);
+        }
+      }
+
+      // Right pocket: Rounded stirrer barware slot
+      for (let y = 92; y <= 288; y++) {
+        for (let x = 438; x <= 486; x++) {
+          const dy = y < 116 ? 116 - y : y > 264 ? y - 264 : 0;
+          if (Math.hypot(x - 462, dy) <= 18) carveLight(x, y);
+        }
+      }
+
+      return { width: w, height: h, data: d };
+    },
+  },
 ];
 
 export function rasterBufferToDataUrl(buffer: RasterBuffer): string {

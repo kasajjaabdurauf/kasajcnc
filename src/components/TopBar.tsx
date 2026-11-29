@@ -1,4 +1,5 @@
 import { Download, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { ExportViewId, ExportViewOption } from '../engine/exportViews';
 
 export type ActiveTab = 'workbench' | 'python' | 'guide';
 
@@ -7,6 +8,9 @@ interface TopBarProps {
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
   onSelectTab: (tab: ActiveTab) => void;
+  exportView: ExportViewId;
+  exportViewOptions: ExportViewOption[];
+  onChangeExportView: (view: ExportViewId) => void;
   onDownloadSvg: () => void;
   onDownloadDxf: () => void;
   canDownload: boolean;
@@ -17,6 +21,9 @@ export function TopBar({
   sidebarCollapsed,
   onToggleSidebar,
   onSelectTab,
+  exportView,
+  exportViewOptions,
+  onChangeExportView,
   onDownloadSvg,
   onDownloadDxf,
   canDownload,
@@ -86,6 +93,24 @@ export function TopBar({
       </nav>
 
       <div className="order-2 md:order-3 flex items-center gap-2 shrink-0">
+        {activeTab === 'workbench' && (
+          <select
+            aria-label="Export View"
+            data-testid="export-view-select"
+            value={exportView}
+            disabled={!canDownload}
+            onChange={(e) => onChangeExportView(e.target.value as ExportViewId)}
+            title="Choose which vector view or CAM layer to download"
+            className="max-w-[165px] px-2 py-1.5 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+          >
+            {exportViewOptions.map((opt) => (
+              <option key={opt.id} value={opt.id} disabled={!opt.available}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        )}
+
         <button
           type="button"
           onClick={onDownloadDxf}

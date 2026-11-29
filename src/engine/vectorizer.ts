@@ -1,18 +1,33 @@
 import {
   alignGlobalCollinearPolygons,
   applySymmetryMode,
+  applyTileRepeat,
   classifyDashedHiddenChains,
+  classifyLineArtVsFill,
   collapseCornerBevels,
+  collapseHollowSkeletonLoops,
+  collapseLineArtDoubleWallLoops,
+  collapseOrthoCornerAntialiasing,
+  collapseThinDashLoops,
   countPathLineCommands,
   deduplicateCenterlinePaths,
+  detectHollowOutlinedStrokes,
+  detectHorizontalTextRowIndices,
+  detectPeriodicGrid,
   ensureWindingOrder,
   fitCircleTaubin,
+  isMicroFeatureLoop,
   mergeCollinearSegments,
+  mergeParallelStrokePaths,
   polygonToPathD,
   pruneSkeletonSpurs,
   removeSelfIntersections,
+  simplifySmallGlyphEps,
   snapCadAngles,
   snapMetricHoleDiameter,
+  snapPeriodicGridPolygons,
+  snapSharpApexIntersections,
+  weldCornerVertices,
 } from './cadGeometry';
 import { validateCamManufacturability } from './camValidator';
 import {
@@ -23,23 +38,59 @@ import {
 } from './colorQuantizer';
 import {
   computeAutoMinAreaPx2,
+  computeEuclideanDistanceTransform,
   extractEdtRidgeSkeleton,
   preprocessForCnc,
 } from './preprocessor';
 import { formatCoord, serializeCncSvg } from './svgPostprocess';
 import {
+  APEX_MAX_ANGLE_DEG,
+  APEX_MERGE_DIST_MM,
   CncCircle,
   CncLayerName,
   CncPath,
   CncPreprocessResult,
   CncVectorResult,
+  CORNER_ANGLE_DEG_THRESHOLD,
+  DASH_ASPECT_RATIO_THRESHOLD,
+  DASH_MAX_THICKNESS_MM,
+  DualViewPayload,
   EngineMode,
+  HOLLOW_WALL_AREA_RATIO_MIN,
+  HOLLOW_WALL_MAX_OFFSET_MM,
+  LINE_ART_PERIMETER_AREA_RATIO_THRESHOLD,
+  MIN_MICRO_FEATURE_MM2,
+  MIN_STROKE_MM,
   Point,
   RasterBuffer,
   ResolvedMode,
   SymmetryMode,
   VectorizeOptions,
 } from './types';
+
+export {
+  APEX_MAX_ANGLE_DEG,
+  APEX_MERGE_DIST_MM,
+  classifyLineArtVsFill,
+  collapseHollowSkeletonLoops,
+  collapseLineArtDoubleWallLoops,
+  collapseOrthoCornerAntialiasing,
+  collapseThinDashLoops,
+  CORNER_ANGLE_DEG_THRESHOLD,
+  DASH_ASPECT_RATIO_THRESHOLD,
+  DASH_MAX_THICKNESS_MM,
+  detectHollowOutlinedStrokes,
+  detectHorizontalTextRowIndices,
+  HOLLOW_WALL_AREA_RATIO_MIN,
+  HOLLOW_WALL_MAX_OFFSET_MM,
+  isMicroFeatureLoop,
+  LINE_ART_PERIMETER_AREA_RATIO_THRESHOLD,
+  mergeParallelStrokePaths,
+  MIN_MICRO_FEATURE_MM2,
+  MIN_STROKE_MM,
+  simplifySmallGlyphEps,
+  snapSharpApexIntersections,
+};
 
 const NEIGHBORS_8: ReadonlyArray<readonly [number, number]> = [
   [-1, -1],
@@ -177,6 +228,158 @@ function countEnclosedPolygonalPockets(
   };
 }
 
+/**
+ * Returns true if a contour loop spans virtually the entire raster canvas (>=97% both axes),
+ * indicating an outer image-border artifact rather than physical part geometry.
+ */
+export function isCanvasBorderArtifact(
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  width: number,
+  height: number,
+): boolean {
+  return maxX - minX >= width * 0.97 && maxY - minY >= height * 0.97;
+}
+
+/**
+ * Inspects contour curvature vs. orthogonal/polygonal straightness:
+ * returns true if >30% of non-trivial contours exhibit smooth continuous curvature
+ * without orthogonal/45-deg straight-edge dominance.
+ */
+function hasOrganicCurvatureDominance(
+  binaryMask: Uint8Array,
+  width: number,
+  height: number,
+  inkField?: Float32Array,
+  isoLevel = 127.5,
+): boolean {
+  let field = inkField;
+  if (!field) {
+    field = new Float32Array(binaryMask.length);
+    for (let i = 0; i < binaryMask.length; i++) {
+      field[i] = binaryMask[i] > 0 ? 255 : 0;
+    }
+  }
+
+  const rawContours = findSubpixelContours(field, width, height, isoLevel, 0);
+  const minDim = Math.max(1, Math.min(width, height));
+  const minArea = Math.max(64, width * height * 0.0012);
+  const epsCoarse = Math.max(1.5, minDim * 0.0042);
+
+  const validLoops: Array<{
+    pts: Point[];
+    area: number;
+    bboxArea: number;
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  }> = [];
+
+  for (const pts of rawContours) {
+    if (pts.length < 10) continue;
+    const area = polygonArea(pts);
+    if (area < minArea) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+    }
+    if (rawContours.length > 1 && isCanvasBorderArtifact(minX, maxX, minY, maxY, width, height)) {
+      continue;
+    }
+    validLoops.push({
+      pts,
+      area,
+      bboxArea: (maxX - minX) * (maxY - minY),
+      minX,
+      maxX,
+      minY,
+      maxY,
+    });
+  }
+
+  if (validLoops.length === 0) return false;
+
+  let smoothCurvedContours = 0;
+  let inspectedContours = 0;
+
+  for (const loop of validLoops) {
+    const poly = approxPolyDp(loop.pts, true, epsCoarse);
+    const polyPerim = perimeter(poly, true);
+    if (polyPerim < 24) continue;
+    inspectedContours++;
+
+    // Measure orthogonal / 45-degree / straight-line dominance
+    let orthoLen = 0;
+    let straightEdgeLen = 0;
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i];
+      const b = poly[(i + 1) % poly.length];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      const deg = ((Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI + 360) % 45;
+      const dist45 = Math.min(deg, 45 - deg);
+      if (dist45 <= 4.0) orthoLen += len;
+      if (len >= minDim * 0.08) straightEdgeLen += len;
+    }
+    const orthoFraction = orthoLen / Math.max(1e-4, polyPerim);
+    const longStraightFraction = straightEdgeLen / Math.max(1e-4, polyPerim);
+
+    // Measure smooth continuous curvature variance between >45° corner vertices
+    const cornerWin = Math.max(5, Math.min(20, minDim * 0.015));
+    const corners = findSharpCorners(loop.pts, 45, true, cornerWin);
+    const anchors = corners.length >= 2 ? corners : [0, Math.floor(loop.pts.length / 2)];
+
+    let curvedPerim = 0;
+    let totalSpanPerim = 0;
+    for (let s = 0; s < anchors.length; s++) {
+      const aIdx = anchors[s];
+      const bIdx = anchors[(s + 1) % anchors.length];
+      const sub =
+        bIdx <= aIdx
+          ? [...loop.pts.slice(aIdx), ...loop.pts.slice(0, bIdx + 1)]
+          : loop.pts.slice(aIdx, bIdx + 1);
+      if (sub.length < 4) continue;
+      const chord = Math.hypot(sub[sub.length - 1].x - sub[0].x, sub[sub.length - 1].y - sub[0].y);
+      const spanLen = perimeter(sub, false);
+      totalSpanPerim += spanLen;
+      if (chord < 8) continue;
+
+      let maxDev = 0;
+      for (let k = 1; k < sub.length - 1; k++) {
+        maxDev = Math.max(maxDev, perpendicularDistance(sub[k], sub[0], sub[sub.length - 1]));
+      }
+      if (maxDev >= Math.max(2.0, chord * 0.055)) {
+        curvedPerim += spanLen;
+      }
+    }
+
+    const loopPerim = perimeter(loop.pts, true);
+    const circularity = loopPerim > 0 ? (4 * Math.PI * loop.area) / (loopPerim * loopPerim) : 0;
+    const isCirclePrimitive = circularity >= 0.84;
+    const curvedRatio = totalSpanPerim > 0 ? curvedPerim / totalSpanPerim : 0;
+    // Also require poly approximation to need many vertices (>6) when curved (rules out hexagons/octagons/circles)
+    if (
+      !isCirclePrimitive &&
+      curvedRatio >= 0.45 &&
+      orthoFraction < 0.45 &&
+      longStraightFraction < 0.45 &&
+      poly.length >= 7
+    ) {
+      smoothCurvedContours++;
+    }
+  }
+
+  return inspectedContours > 0 && smoothCurvedContours / inspectedContours > 0.3;
+}
+
 export function detectEngineMode(
   binaryMask: Uint8Array,
   edt: Float32Array,
@@ -184,6 +387,8 @@ export function detectEngineMode(
   height: number,
   isColorImage = false,
   distinctColorCount = 1,
+  inkField?: Float32Array,
+  isoLevel = 127.5,
 ): ResolvedMode {
   const minDim = Math.max(1, Math.min(width, height));
   let fgCount = 0;
@@ -325,7 +530,7 @@ export function detectEngineMode(
     }
   }
 
-  // Monochrome / 2-tone closed-pocket logos & high-contrast varied-stroke artwork -> Polygonal / Fretwork (zero Beziers)
+  // Monochrome / 2-tone closed-pocket artwork -> distinguish Organic Curve (>30% smooth non-ortho contours) vs Polygonal Fretwork
   if (
     maxEdtRatio > 0.0145 ||
     fgRatio > 0.135 ||
@@ -334,6 +539,9 @@ export function detectEngineMode(
     nonRingGlyphComps >= 8 ||
     (totalComps >= 18 && nonDashComps >= 10)
   ) {
+    if (hasOrganicCurvatureDominance(binaryMask, width, height, inkField, isoLevel)) {
+      return 'organic_curve';
+    }
     return 'polygonal_fretwork';
   }
 
@@ -632,8 +840,7 @@ function rotateClosedForArcs(pts: Point[]): Point[] {
   const step = Math.max(3, Math.min(18, Math.floor(n / 18)));
   let sharpestIdx = 0;
   let sharpestDot = 2;
-  let flattestIdx = 0;
-  let flattestDot = -2;
+  const dots = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const prev = pts[(i - step + n) % n];
     const curr = pts[i];
@@ -644,19 +851,40 @@ function rotateClosedForArcs(pts: Point[]): Point[] {
     const v2y = next.y - curr.y;
     const l1 = Math.hypot(v1x, v1y);
     const l2 = Math.hypot(v2x, v2y);
-    if (l1 < 1e-4 || l2 < 1e-4) continue;
+    if (l1 < 1e-4 || l2 < 1e-4) {
+      dots[i] = 1;
+      continue;
+    }
     const dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+    dots[i] = dot;
     if (dot < sharpestDot) {
       sharpestDot = dot;
       sharpestIdx = i;
     }
-    if (dot > flattestDot) {
-      flattestDot = dot;
-      flattestIdx = i;
+  }
+  if (sharpestDot < 0.72) {
+    return [...pts.slice(sharpestIdx), ...pts.slice(0, sharpestIdx)];
+  }
+  // Smooth closed loop (e.g., obround slot): pick the midpoint of the longest contiguous flat run
+  let bestRunLen = 0;
+  let bestMidIdx = 0;
+  const threshold = 0.996;
+  let curLen = 0;
+  let curStart = 0;
+  for (let pass = 0; pass < n * 2; pass++) {
+    const idx = pass % n;
+    if (dots[idx] >= threshold) {
+      if (curLen === 0) curStart = pass;
+      curLen++;
+      if (curLen > bestRunLen && curLen <= n) {
+        bestRunLen = curLen;
+        bestMidIdx = (curStart + Math.floor(curLen / 2)) % n;
+      }
+    } else {
+      curLen = 0;
     }
   }
-  const bestIdx = sharpestDot < 0.72 ? sharpestIdx : flattestIdx;
-  return [...pts.slice(bestIdx), ...pts.slice(0, bestIdx)];
+  return [...pts.slice(bestMidIdx), ...pts.slice(0, bestMidIdx)];
 }
 
 export function isSmoothCircularArc(
@@ -705,7 +933,7 @@ export function isSmoothCircularArc(
     const eps = Math.max(0.4, 0.008 * segLen);
     const poly = approxPolyDp(segment, false, eps);
     const polyErr = maxPolylineDeviation(segment, poly);
-    if (polyErr <= 1.2) return false;
+    if (poly.length < 4 && polyErr <= 1.2) return false;
   }
 
   if (segment.length >= 16) {
@@ -944,13 +1172,13 @@ function estimateEndpointTangents(seg: Point[]): [Point, Point] {
   const n = seg.length;
   const p0 = seg[0];
   const p1 = seg[n - 1];
-  const span = Math.max(1, Math.min(7, Math.floor(n / 4)));
+  const span = Math.max(1, Math.min(10, Math.floor(n / 3)));
   let dx1 = 0;
   let dy1 = 0;
   let dx2 = 0;
   let dy2 = 0;
   for (let k = 1; k <= span; k++) {
-    const w = 1 / k;
+    const w = k;
     dx1 += w * (seg[k].x - p0.x);
     dy1 += w * (seg[k].y - p0.y);
     dx2 += w * (seg[n - 1 - k].x - p1.x);
@@ -1036,8 +1264,10 @@ function fitCubicBezierSingle(
   const cp2Dev = perpendicularDistance(cp2, p0, p3);
   const devLimit = maxSegDev * 2.5 + 2.0;
   if (Math.max(cp1Dev, cp2Dev) > devLimit) {
-    const clamped1 = Math.min(alpha1, chord * 0.65);
-    const clamped2 = Math.min(alpha2, chord * 0.65);
+    const s1 = cp1Dev > devLimit ? devLimit / cp1Dev : 1;
+    const s2 = cp2Dev > devLimit ? devLimit / cp2Dev : 1;
+    const clamped1 = Math.min(alpha1 * s1, chord * 0.65);
+    const clamped2 = Math.min(alpha2 * s2, chord * 0.65);
     cp1 = { x: p0.x + tHat1.x * clamped1, y: p0.y + tHat1.y * clamped1 };
     cp2 = { x: p3.x + tHat2.x * clamped2, y: p3.y + tHat2.y * clamped2 };
   }
@@ -1072,7 +1302,8 @@ function reparameterizeCubic(
 
 export type FittedCurveOp =
   | { kind: 'L'; p: Point }
-  | { kind: 'C'; cp1: Point; cp2: Point; p: Point };
+  | { kind: 'C'; cp1: Point; cp2: Point; p: Point }
+  | { kind: 'A'; r: number; largeFlag: number; sweepFlag: number; p: Point };
 
 function fitCubicSchneiderG1(
   seg: Point[],
@@ -1104,7 +1335,7 @@ function fitCubicSchneiderG1(
 
   let { bestErr: maxErr, bestIdx: splitIdx } = measureDev(b0, b1, b2, b3, u);
   if (maxErr > maxErrorPx && seg.length >= 6) {
-    for (let iter = 0; iter < 3; iter++) {
+    for (let iter = 0; iter < 4; iter++) {
       const uNext = reparameterizeCubic(seg, b0, b1, b2, b3, u);
       const [c0, c1, c2, c3] = fitCubicBezierSingle(seg, tHat1, tHat2, uNext);
       const devNext = measureDev(c0, c1, c2, c3, uNext);
@@ -1123,12 +1354,15 @@ function fitCubicSchneiderG1(
     }
   }
 
-  if (maxErr <= maxErrorPx || depth >= maxDepth || seg.length < 5) {
+  if (seg.length < 5 && depth === 0 && maxErr > maxErrorPx * 2) {
+    return seg.slice(1).map((p) => ({ kind: 'L' as const, p }));
+  }
+  if (seg.length < 5 || maxErr <= maxErrorPx || depth >= maxDepth) {
     return [{ kind: 'C', cp1: b1, cp2: b2, p: b3 }];
   }
 
   splitIdx = Math.max(2, Math.min(seg.length - 3, splitIdx));
-  const kSpan = Math.min(3, splitIdx, seg.length - 1 - splitIdx);
+  const kSpan = Math.min(6, splitIdx, seg.length - 1 - splitIdx);
   const tCenter = unitVec(
     seg[splitIdx + kSpan].x - seg[splitIdx - kSpan].x,
     seg[splitIdx + kSpan].y - seg[splitIdx - kSpan].y,
@@ -1158,8 +1392,8 @@ export function fitContourSegment(
   }
   if (
     seg.length <= 2 ||
-    maxLineErr <= Math.max(0.4, maxErrorPx * 0.6) ||
-    (chord >= 8 && maxLineErr <= 0.85)
+    maxLineErr <= Math.max(0.35, Math.min(0.55, maxErrorPx * 0.3)) ||
+    (chord >= 8 && maxLineErr <= 0.55)
   ) {
     return [{ kind: 'L', p: p1 }];
   }
@@ -1183,6 +1417,7 @@ function fitCadNonArcSpan(
   upscaleFactor: number,
   angleSnap: boolean,
   desiredWinding?: 'ccw' | 'cw',
+  scaleMm = 0.1,
 ): { ops: FittedCurveOp[]; startPt: Point } {
   if (seg.length < 2) return { ops: [], startPt: seg[0] ?? { x: 0, y: 0 } };
 
@@ -1199,6 +1434,9 @@ function fitCadNonArcSpan(
     Math.max(4.0, 2.5 * upscaleFactor),
     Math.max(8.0, 5.0 * upscaleFactor),
   );
+  if (angleSnap) {
+    dpPoly = collapseOrthoCornerAntialiasing(dpPoly, closed, scaleMm, upscaleFactor);
+  }
   if (closed) {
     dpPoly = removeSelfIntersections(dpPoly);
     if (desiredWinding) dpPoly = ensureWindingOrder(dpPoly, desiredWinding);
@@ -1206,9 +1444,12 @@ function fitCadNonArcSpan(
 
   const dpVertCount = dpPoly.length;
   if (dpVertCount >= 2 && dpVertCount <= Math.max(24, Math.round(seg.length * 0.25))) {
-    const snappedPoly = angleSnap
+    let snappedPoly = angleSnap
       ? snapCadAngles(snapOrthogonal45(dpPoly, closed), closed, 1.5)
       : dpPoly;
+    if (angleSnap) {
+      snappedPoly = collapseOrthoCornerAntialiasing(snappedPoly, closed, scaleMm, upscaleFactor);
+    }
     const polyClosed =
       closed && snappedPoly.length >= 3 ? [...snappedPoly, snappedPoly[0]] : snappedPoly;
     const polyErr = maxPolylineDeviation(seg, polyClosed);
@@ -1234,11 +1475,27 @@ function fitCadNonArcSpan(
       }
     }
     const isMechanicalPolygon =
-      dpVertCount <= 2 || (corners.length >= 1 && maxTurn >= 30 && minTurn >= 10);
+      dpVertCount <= 2 ||
+      (corners.length >= 2 &&
+        dpVertCount <= corners.length + (closed ? 2 : 3) &&
+        maxTurn >= 30 &&
+        minTurn >= 24) ||
+      (closed &&
+        dpVertCount >= 3 &&
+        dpVertCount <= 12 &&
+        polyErr <= Math.max(2.6, 1.15 * upscaleFactor) &&
+        maxTurn >= 45 &&
+        minTurn >= 28);
     if (polyErr <= Math.max(4.4, 1.45 * upscaleFactor) && isMechanicalPolygon) {
+      const welded = weldCornerVertices(
+        snappedPoly,
+        closed,
+        Math.max(4.0, 3.6 * upscaleFactor),
+        Math.max(6.0 * upscaleFactor, 12.0),
+      );
       return {
-        startPt: snappedPoly[0],
-        ops: snappedPoly.slice(1).map((p) => ({ kind: 'L' as const, p })),
+        startPt: welded[0],
+        ops: welded.slice(1).map((p) => ({ kind: 'L' as const, p })),
       };
     }
   }
@@ -1286,9 +1543,13 @@ function fitCadNonArcSpan(
   }
 
   if (allSpansStraight && dpPoly.length >= 2) {
-    const snapped = angleSnap
+    let snapped = angleSnap
       ? snapCadAngles(snapOrthogonal45(dpPoly, closed), closed, 1.5)
       : dpPoly;
+    if (angleSnap) {
+      snapped = collapseOrthoCornerAntialiasing(snapped, closed, scaleMm, upscaleFactor);
+      snapped = mergeCollinearSegments(snapped, closed, 2.0, Math.max(0.85, 0.35 * upscaleFactor));
+    }
     return {
       startPt: snapped[0],
       ops: snapped.slice(1).map((p) => ({ kind: 'L' as const, p })),
@@ -1308,16 +1569,125 @@ function fitCadNonArcSpan(
       maxD = Math.max(maxD, perpendicularDistance(sub[i], sub[0], sub[sub.length - 1]));
     }
     if (maxD <= straightTol) {
-      const snapped = angleSnap
-        ? snapOrthogonal45([sub[0], sub[sub.length - 1]], false)
-        : [sub[0], sub[sub.length - 1]];
-      ops.push({ kind: 'L', p: snapped[1] });
+      ops.push({ kind: 'L', p: sub[sub.length - 1] });
     } else {
       ops.push(...fitContourSegment(sub, bezierErrPx, 0, 6));
     }
   }
 
   return { startPt, ops };
+}
+
+function fitOpenArcBetweenCorners(
+  pts: Point[],
+  startIdx: number,
+  endIdx: number,
+  minRadiusPx: number,
+  maxErrPx: number,
+  upscaleFactor: number,
+): { startIdx: number; endIdx: number; cx: number; cy: number; r: number; totalSweep: number } | null {
+  const spanCount = endIdx - startIdx + 1;
+  if (spanCount < 5) return null;
+  const maxTrim = Math.min(3, Math.floor((endIdx - startIdx) * 0.08));
+
+  for (let trim = 0; trim <= maxTrim; trim++) {
+    const s = startIdx + trim;
+    const e = endIdx - trim;
+    if (e - s + 1 < 5) break;
+    const sub = pts.slice(s, e + 1);
+    const fit = fitCircleTaubin(sub);
+    if (!fit || fit.r < minRadiusPx || fit.maxError > maxErrPx) continue;
+
+    let totalSweep = 0;
+    let posSteps = 0;
+    let negSteps = 0;
+    let prevAng = Math.atan2(sub[0].y - fit.cy, sub[0].x - fit.cx);
+    for (let k = 1; k < sub.length; k++) {
+      const ang = Math.atan2(sub[k].y - fit.cy, sub[k].x - fit.cx);
+      let da = ang - prevAng;
+      while (da > Math.PI) da -= 2 * Math.PI;
+      while (da < -Math.PI) da += 2 * Math.PI;
+      totalSweep += da;
+      if (da > 0.004) posSteps++;
+      if (da < -0.004) negSteps++;
+      prevAng = ang;
+    }
+
+    const absSweepDeg = (Math.abs(totalSweep) * 180) / Math.PI;
+    if (absSweepDeg < 25) continue;
+    if (posSteps > 0 && negSteps > 0 && Math.min(posSteps, negSteps) > Math.max(1, Math.floor(sub.length * 0.12))) {
+      continue;
+    }
+
+    let maxSagitta = 0;
+    const p0 = sub[0];
+    const p1 = sub[sub.length - 1];
+    for (let k = 1; k < sub.length - 1; k++) {
+      const d = perpendicularDistance(sub[k], p0, p1);
+      if (d > maxSagitta) maxSagitta = d;
+    }
+    const minSag = absSweepDeg >= 180 ? 0.8 : Math.max(0.8, fit.r * 0.01);
+    if (absSweepDeg < 180 && maxSagitta < minSag) continue;
+
+    // Guard against misclassifying a straight line with tiny jitter as a wide-radius arc
+    const poly = approxPolyDp(sub, false, Math.max(0.4, 0.008 * perimeter(sub, false)));
+    const polyErr = maxPolylineDeviation(sub, poly);
+    if (absSweepDeg < 120 && polyErr <= Math.max(0.85, 0.4 * upscaleFactor)) continue;
+
+    return {
+      startIdx: s,
+      endIdx: e,
+      cx: fit.cx,
+      cy: fit.cy,
+      r: fit.r,
+      totalSweep,
+    };
+  }
+  return null;
+}
+
+function snapEndpointToCircle(
+  pt: Point,
+  dirSeg: Point[] | null,
+  fromEnd: boolean,
+  cx: number,
+  cy: number,
+  r: number,
+  maxDistPx: number,
+): Point {
+  if (dirSeg && dirSeg.length >= 2) {
+    const pA = fromEnd ? dirSeg[dirSeg.length - 2] : dirSeg[1];
+    const pB = fromEnd ? dirSeg[dirSeg.length - 1] : dirSeg[0];
+    const dx = pB.x - pA.x;
+    const dy = pB.y - pA.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-4) {
+      const ux = dx / len;
+      const uy = dy / len;
+      const fx = pB.x - cx;
+      const fy = pB.y - cy;
+      const b = 2 * (fx * ux + fy * uy);
+      const c = fx * fx + fy * fy - r * r;
+      const disc = b * b - 4 * c;
+      if (disc >= 0) {
+        const sq = Math.sqrt(disc);
+        const t1 = (-b - sq) * 0.5;
+        const t2 = (-b + sq) * 0.5;
+        const tBest = Math.abs(t1) <= Math.abs(t2) ? t1 : t2;
+        if (Math.abs(tBest) <= maxDistPx) {
+          return { x: pB.x + tBest * ux, y: pB.y + tBest * uy };
+        }
+      }
+    }
+  }
+  const d = Math.hypot(pt.x - cx, pt.y - cy);
+  if (d > 1e-5 && Math.abs(d - r) <= maxDistPx) {
+    return {
+      x: cx + ((pt.x - cx) / d) * r,
+      y: cy + ((pt.y - cy) / d) * r,
+    };
+  }
+  return pt;
 }
 
 function buildPathWithArcs(
@@ -1332,129 +1702,268 @@ function buildPathWithArcs(
   allowBeziers = true,
 ): { d: string; arcCount: number; bezierCount: number; lineCount: number; polyPoints?: Point[] } {
   const orientedRaw = closed && desiredWinding ? ensureWindingOrder(rawPts, desiredWinding) : rawPts;
-  let ptsWork = closed ? rotateClosedForArcs(orientedRaw) : orientedRaw;
-  if (closed && ptsWork.length >= 3) {
-    ptsWork = [...ptsWork, ptsWork[0]];
+  const sharpCornerWin = Math.max(4, Math.min(18, 4.0 * upscaleFactor));
+  const rawSharpCorners =
+    orientedRaw.length >= 8 ? findSharpCorners(orientedRaw, 35, closed, sharpCornerWin) : [];
+
+  let ptsWork: Point[];
+  let cornerBounds: number[] = [];
+  if (closed && rawSharpCorners.length >= 1) {
+    const c0 = rawSharpCorners[0];
+    const rot = [...orientedRaw.slice(c0), ...orientedRaw.slice(0, c0)];
+    ptsWork = [...rot, rot[0]];
+    const origN = orientedRaw.length;
+    cornerBounds = [
+      ...rawSharpCorners.map((c) => (c - c0 + origN) % origN).sort((a, b) => a - b),
+      origN,
+    ];
+  } else {
+    ptsWork = closed ? rotateClosedForArcs(orientedRaw) : orientedRaw;
+    if (closed && ptsWork.length >= 3) {
+      ptsWork = [...ptsWork, ptsWork[0]];
+    }
+    if (!closed && rawSharpCorners.length > 0) {
+      cornerBounds = Array.from(new Set([0, ...rawSharpCorners, ptsWork.length - 1])).sort(
+        (a, b) => a - b,
+      );
+    }
   }
+
   const n = ptsWork.length;
   if (n < 2) return { d: '', arcCount: 0, bezierCount: 0, lineCount: 0 };
 
   const minRadiusPx = Math.max(12, 5 * upscaleFactor);
-  const baseSeed = Math.max(24, Math.round(12 * upscaleFactor));
-  const seedSpans = [baseSeed * 3, baseSeed * 2, baseSeed];
+  const cornerArcErrPx = Math.min(
+    2.8 * upscaleFactor,
+    Math.max(0.95 * upscaleFactor, 0.08 / Math.max(1e-5, scaleMm)),
+  );
+  const arcSpans: Array<{
+    startIdx: number;
+    endIdx: number;
+    cx: number;
+    cy: number;
+    r: number;
+    totalSweep?: number;
+  }> = [];
 
-  const arcSpans: Array<{ startIdx: number; endIdx: number; cx: number; cy: number; r: number }> = [];
-  let i = 0;
-  while (i < n - 14) {
-    const probeEnd = Math.min(n - 1, i + baseSeed);
-    const pA = ptsWork[i];
-    const pB = ptsWork[probeEnd];
-    let probeSagitta = 0;
-    for (let k = i + 1; k < probeEnd; k++) {
-      probeSagitta = Math.max(probeSagitta, perpendicularDistance(ptsWork[k], pA, pB));
-    }
-
-    if (probeSagitta < 0.45 && i + baseSeed * 2 < n) {
-      const pC = ptsWork[i + baseSeed * 2];
-      let wideSagitta = 0;
-      for (let k = i + 1; k < i + baseSeed * 2; k += 2) {
-        wideSagitta = Math.max(wideSagitta, perpendicularDistance(ptsWork[k], pA, pC));
+  if (cornerBounds.length >= 2) {
+    for (let cb = 0; cb < cornerBounds.length - 1; cb++) {
+      const a = cornerBounds[cb];
+      const b = cornerBounds[cb + 1];
+      const arcHit = fitOpenArcBetweenCorners(
+        ptsWork,
+        a,
+        b,
+        minRadiusPx,
+        cornerArcErrPx,
+        upscaleFactor,
+      );
+      if (arcHit) {
+        arcSpans.push(arcHit);
       }
-      if (wideSagitta < 0.7) {
-        i += baseSeed;
-        continue;
-      }
-    }
-
-    let wideEnd = Math.min(n, i + baseSeed);
-    let initFit: { cx: number; cy: number; r: number; maxError: number } | null = null;
-    for (const spanLen of seedSpans) {
-      if (i + spanLen > n && spanLen > baseSeed) continue;
-      const candEnd = Math.min(n, i + spanLen);
-      const segCand = ptsWork.slice(i, candEnd);
-      if (segCand.length < 14) continue;
-      const fit = fitCircleTaubin(segCand);
-      if (
-        fit !== null &&
-        fit.r >= minRadiusPx &&
-        fit.maxError <= Math.min(2.2, Math.max(1.3, fit.r * 0.02)) &&
-        (probeSagitta >= 0.45 || segCand.length >= 24) &&
-        isSmoothCircularArc(segCand, fit.cx, fit.cy, fit.r, 5, false, minRadiusPx)
-      ) {
-        wideEnd = candEnd;
-        initFit = fit;
-        break;
-      }
-    }
-
-    if (!initFit) {
-      i += probeSagitta < 0.45 ? 8 : 3;
-      continue;
-    }
-
-    let bestEnd = wideEnd;
-    let bestFit = initFit;
-    let stepEnd = wideEnd + 12;
-    while (stepEnd <= n) {
-      const seg = ptsWork.slice(i, stepEnd);
-      const fit = fitCircleTaubin(seg);
-      if (
-        fit &&
-        fit.r >= minRadiusPx &&
-        fit.maxError <= Math.min(3.5, Math.max(2.0, fit.r * 0.018)) &&
-        isSmoothCircularArc(seg, fit.cx, fit.cy, fit.r, 5, false, minRadiusPx)
-      ) {
-        bestEnd = stepEnd;
-        bestFit = fit;
-        if (stepEnd === n) break;
-        stepEnd = Math.min(n, stepEnd + 12);
-      } else {
-        break;
-      }
-    }
-
-    while (bestEnd < n) {
-      const seg = ptsWork.slice(i, bestEnd + 1);
-      const fit = fitCircleTaubin(seg);
-      if (
-        fit &&
-        fit.r >= minRadiusPx &&
-        fit.maxError <= Math.min(3.5, Math.max(2.0, fit.r * 0.018)) &&
-        isSmoothCircularArc(seg, fit.cx, fit.cy, fit.r, 5, false, minRadiusPx)
-      ) {
-        bestEnd += 1;
-        bestFit = fit;
-      } else {
-        break;
-      }
-    }
-
-    const finalSeg = ptsWork.slice(i, bestEnd);
-    const p0 = finalSeg[0];
-    const p1 = finalSeg[finalSeg.length - 1];
-    const sweepApprox =
-      bestFit.r > 1
-        ? (2 * Math.asin(Math.min(1, Math.hypot(p1.x - p0.x, p1.y - p0.y) / (2 * bestFit.r))) * 180) /
-          Math.PI
-        : 0;
-    const tightEnough =
-      sweepApprox >= 85 || bestFit.maxError <= Math.min(1.65, bestFit.r * 0.011);
-    if (
-      tightEnough &&
-      isSmoothCircularArc(finalSeg, bestFit.cx, bestFit.cy, bestFit.r, 40, true, minRadiusPx)
-    ) {
-      arcSpans.push({
-        startIdx: i,
-        endIdx: bestEnd - 1,
-        cx: bestFit.cx,
-        cy: bestFit.cy,
-        r: bestFit.r,
-      });
-      i = bestEnd - 1;
-    } else {
-      i += 3;
     }
   }
+
+  if (arcSpans.length === 0) {
+    const baseSeed = Math.max(24, Math.round(12 * upscaleFactor));
+    const seedSpans = [baseSeed * 3, baseSeed * 2, baseSeed];
+    let i = 0;
+    while (i < n - 14) {
+      const probeEnd = Math.min(n - 1, i + baseSeed);
+      const pA = ptsWork[i];
+      const pB = ptsWork[probeEnd];
+      let probeSagitta = 0;
+      for (let k = i + 1; k < probeEnd; k++) {
+        probeSagitta = Math.max(probeSagitta, perpendicularDistance(ptsWork[k], pA, pB));
+      }
+
+      if (probeSagitta < 0.45 && i + baseSeed * 2 < n) {
+        const pC = ptsWork[i + baseSeed * 2];
+        let wideSagitta = 0;
+        for (let k = i + 1; k < i + baseSeed * 2; k += 2) {
+          wideSagitta = Math.max(wideSagitta, perpendicularDistance(ptsWork[k], pA, pC));
+        }
+        if (wideSagitta < 0.7) {
+          i += baseSeed;
+          continue;
+        }
+      }
+
+      let wideEnd = Math.min(n, i + baseSeed);
+      let initFit: { cx: number; cy: number; r: number; maxError: number } | null = null;
+      for (const spanLen of seedSpans) {
+        if (i + spanLen > n && spanLen > baseSeed) continue;
+        const candEnd = Math.min(n, i + spanLen);
+        const segCand = ptsWork.slice(i, candEnd);
+        if (segCand.length < 14) continue;
+        const fit = fitCircleTaubin(segCand);
+        if (
+          fit !== null &&
+          fit.r >= minRadiusPx &&
+          fit.maxError <= Math.min(2.2, Math.max(1.3, fit.r * 0.02)) &&
+          (probeSagitta >= 0.45 || segCand.length >= 24) &&
+          isSmoothCircularArc(segCand, fit.cx, fit.cy, fit.r, 5, false, minRadiusPx)
+        ) {
+          wideEnd = candEnd;
+          initFit = fit;
+          break;
+        }
+      }
+
+      if (!initFit) {
+        i += probeSagitta < 0.45 ? 8 : 3;
+        continue;
+      }
+
+      let bestStart = i;
+      let bestEnd = wideEnd;
+      let bestFit = initFit;
+      const expandArcFrom = (startAt: number, initialEnd: number, initialFit: typeof initFit) => {
+        let curEnd = initialEnd;
+        let curFit = initialFit;
+        let stepEnd = curEnd + 12;
+        while (stepEnd <= n) {
+          const seg = ptsWork.slice(startAt, stepEnd);
+          const fit = fitCircleTaubin(seg);
+          if (
+            fit &&
+            fit.r >= minRadiusPx &&
+            fit.maxError <= Math.min(3.5, Math.max(2.0, fit.r * 0.018)) &&
+            isSmoothCircularArc(seg, fit.cx, fit.cy, fit.r, 5, false, minRadiusPx)
+          ) {
+            curEnd = stepEnd;
+            curFit = fit;
+            if (stepEnd === n) break;
+            stepEnd = Math.min(n, stepEnd + 12);
+          } else {
+            break;
+          }
+        }
+        while (curEnd < n) {
+          const seg = ptsWork.slice(startAt, curEnd + 1);
+          const fit = fitCircleTaubin(seg);
+          if (
+            fit &&
+            fit.r >= minRadiusPx &&
+            fit.maxError <= Math.min(3.5, Math.max(2.0, fit.r * 0.018)) &&
+            isSmoothCircularArc(seg, fit.cx, fit.cy, fit.r, 5, false, minRadiusPx)
+          ) {
+            curEnd += 1;
+            curFit = fit;
+          } else {
+            break;
+          }
+        }
+        return { end: curEnd, fit: curFit };
+      };
+
+      const firstExp = expandArcFrom(i, wideEnd, initFit);
+      bestEnd = firstExp.end;
+      bestFit = firstExp.fit;
+
+      // If i started early on a flat tangent wall, trimming flat lead-in points lets the circle fit span the full semicircle.
+      if (bestEnd < n) {
+        const maxShift = Math.min(Math.round(14 * upscaleFactor), Math.floor((bestEnd - i) * 0.45));
+        for (let shift = 4; shift <= maxShift; shift += 4) {
+          const candStart = i + shift;
+          if (bestEnd - candStart < 14) break;
+          const seedEnd = Math.min(n, Math.max(bestEnd, candStart + baseSeed));
+          const seedSeg = ptsWork.slice(candStart, seedEnd);
+          const seedFit = fitCircleTaubin(seedSeg);
+          if (
+            seedFit &&
+            seedFit.r >= minRadiusPx &&
+            seedFit.maxError <= Math.min(2.4, Math.max(1.35, seedFit.r * 0.02)) &&
+            isSmoothCircularArc(seedSeg, seedFit.cx, seedFit.cy, seedFit.r, 5, false, minRadiusPx)
+          ) {
+            const candExp = expandArcFrom(candStart, seedEnd, seedFit);
+            if (candExp.end > bestEnd + Math.max(8, Math.round(6 * upscaleFactor))) {
+              bestStart = candStart;
+              bestEnd = candExp.end;
+              bestFit = candExp.fit;
+            }
+          }
+        }
+      }
+
+      const finalSeg = ptsWork.slice(bestStart, bestEnd);
+      const p0 = finalSeg[0];
+      const p1 = finalSeg[finalSeg.length - 1];
+      const sweepApprox =
+        bestFit.r > 1
+          ? (2 * Math.asin(Math.min(1, Math.hypot(p1.x - p0.x, p1.y - p0.y) / (2 * bestFit.r))) * 180) /
+            Math.PI
+          : 0;
+      const tightEnough =
+        sweepApprox >= 85 || bestFit.maxError <= Math.min(1.65, bestFit.r * 0.011);
+      if (
+        tightEnough &&
+        isSmoothCircularArc(finalSeg, bestFit.cx, bestFit.cy, bestFit.r, 40, true, minRadiusPx)
+      ) {
+        arcSpans.push({
+          startIdx: bestStart,
+          endIdx: bestEnd - 1,
+          cx: bestFit.cx,
+          cy: bestFit.cy,
+          r: bestFit.r,
+        });
+        i = bestEnd - 1;
+      } else {
+        i += 3;
+      }
+    }
+
+    // Merge consecutive co-circular arc spans split near a 90-degree apex into one continuous arc
+    if (arcSpans.length >= 2) {
+      let m = 0;
+      while (m < arcSpans.length - 1) {
+        const s1 = arcSpans[m];
+        const s2 = arcSpans[m + 1];
+        if (s2.startIdx - s1.endIdx <= 4) {
+          const maxTrim = Math.min(Math.round(8 * upscaleFactor), Math.floor((s1.endIdx - s1.startIdx) * 0.2));
+          let mergedFit: { s: number; e: number; cx: number; cy: number; r: number } | null = null;
+          for (const tA of [0, 4, 8, maxTrim]) {
+            if (tA > maxTrim) continue;
+            for (const tB of [0, 4, 8, maxTrim]) {
+              if (tB > maxTrim) continue;
+              const cs = s1.startIdx + tA;
+              const ce = s2.endIdx - tB;
+              if (ce - cs < 16) continue;
+              const seg = ptsWork.slice(cs, ce + 1);
+              const fit = fitCircleTaubin(seg);
+              if (
+                fit &&
+                fit.r >= minRadiusPx &&
+                fit.maxError <= Math.min(3.5, Math.max(2.0, fit.r * 0.022)) &&
+                isSmoothCircularArc(seg, fit.cx, fit.cy, fit.r, 40, true, minRadiusPx)
+              ) {
+                mergedFit = { s: cs, e: ce, cx: fit.cx, cy: fit.cy, r: fit.r };
+                break;
+              }
+            }
+            if (mergedFit) break;
+          }
+          if (mergedFit) {
+            arcSpans.splice(m, 2, {
+              startIdx: mergedFit.s,
+              endIdx: mergedFit.e,
+              cx: mergedFit.cx,
+              cy: mergedFit.cy,
+              r: mergedFit.r,
+            });
+            continue;
+          }
+        }
+        m++;
+      }
+    }
+  }
+
+  const maxMicroLenPx = Math.max(
+    0.35 / Math.max(1e-5, scaleMm),
+    Math.min(0.85 / Math.max(1e-5, scaleMm), 5.2 * upscaleFactor),
+  );
+  const minNeighborLenPx = Math.max(6.0 * upscaleFactor, 1.5 / Math.max(1e-5, scaleMm));
 
   if (arcSpans.length === 0) {
     if (!allowBeziers) {
@@ -1467,9 +1976,13 @@ function buildPathWithArcs(
         Math.max(10.0, 5.0 * upscaleFactor),
       );
       if (angleSnap) {
+        poly = collapseOrthoCornerAntialiasing(poly, closed, scaleMm, upscaleFactor);
         poly = snapCadAngles(poly, closed, 1.5);
+        poly = collapseOrthoCornerAntialiasing(poly, closed, scaleMm, upscaleFactor);
         poly = mergeCollinearSegments(poly, closed, 2.0, Math.max(1.2, 0.5 * upscaleFactor));
       }
+      poly = weldCornerVertices(poly, closed, maxMicroLenPx, minNeighborLenPx);
+      poly = snapSharpApexIntersections(poly, closed, scaleMm, upscaleFactor);
       if (closed) {
         poly = removeSelfIntersections(poly);
         if (desiredWinding) poly = ensureWindingOrder(poly, desiredWinding);
@@ -1485,8 +1998,30 @@ function buildPathWithArcs(
       upscaleFactor,
       angleSnap,
       desiredWinding,
+      scaleMm,
     );
     if (fitted.ops.length === 0) return { d: '', arcCount: 0, bezierCount: 0, lineCount: 0 };
+    if (fitted.ops.every((op) => op.kind === 'L')) {
+      let poly: Point[] = [fitted.startPt, ...fitted.ops.map((op) => (op as { kind: 'L'; p: Point }).p)];
+      if (
+        closed &&
+        poly.length >= 4 &&
+        Math.hypot(poly[poly.length - 1].x - poly[0].x, poly[poly.length - 1].y - poly[0].y) <= 1.0
+      ) {
+        poly.pop();
+      }
+      if (angleSnap) {
+        poly = collapseOrthoCornerAntialiasing(poly, closed, scaleMm, upscaleFactor);
+      }
+      poly = weldCornerVertices(poly, closed, maxMicroLenPx, minNeighborLenPx);
+      poly = snapSharpApexIntersections(poly, closed, scaleMm, upscaleFactor);
+      if (closed) {
+        poly = removeSelfIntersections(poly);
+        if (desiredWinding) poly = ensureWindingOrder(poly, desiredWinding);
+      }
+      const resPoly = polygonToPathD(poly, scaleMm, closed, decimals);
+      return { d: resPoly.d, arcCount: 0, bezierCount: 0, lineCount: resPoly.lineCount, polyPoints: poly };
+    }
     let curFx = formatCoord(fitted.startPt.x * scaleMm, decimals);
     let curFy = formatCoord(fitted.startPt.y * scaleMm, decimals);
     const cmds = [`M${curFx} ${curFy}`];
@@ -1503,7 +2038,7 @@ function buildPathWithArcs(
         curFx = nx;
         curFy = ny;
         lineCount++;
-      } else {
+      } else if (op.kind === 'C') {
         const nx = formatCoord(op.p.x * scaleMm, decimals);
         const ny = formatCoord(op.p.y * scaleMm, decimals);
         cmds.push(
@@ -1532,7 +2067,13 @@ function buildPathWithArcs(
       rawPieces.push(slice);
       let segPoly = approxPolyDp(slice, false, epsilonPx);
       segPoly = mergeCollinearSegments(segPoly, false, 2.0, Math.max(0.85, 0.35 * upscaleFactor));
-      if (angleSnap) segPoly = snapOrthogonal45(segPoly, false);
+      if (angleSnap) {
+        segPoly = collapseOrthoCornerAntialiasing(segPoly, false, scaleMm, upscaleFactor);
+        segPoly = snapCadAngles(snapOrthogonal45(segPoly, false), false, 1.5);
+        segPoly = collapseOrthoCornerAntialiasing(segPoly, false, scaleMm, upscaleFactor);
+      }
+      segPoly = weldCornerVertices(segPoly, false, maxMicroLenPx, minNeighborLenPx);
+      segPoly = snapSharpApexIntersections(segPoly, false, scaleMm, upscaleFactor);
       straightPieces.push(segPoly);
     } else {
       rawPieces.push([ptsWork[cursor]]);
@@ -1540,7 +2081,7 @@ function buildPathWithArcs(
     }
     cursor = span.endIdx;
   }
-  const rawTail = cursor < n - 1 ? ptsWork.slice(cursor) : [ptsWork[n - 1]];
+  let rawTail = cursor < n - 1 ? ptsWork.slice(cursor) : [ptsWork[n - 1]];
   let tailPoly =
     cursor < n - 1
       ? mergeCollinearSegments(
@@ -1551,12 +2092,49 @@ function buildPathWithArcs(
         )
       : [ptsWork[n - 1]];
   if (angleSnap && tailPoly.length >= 2) {
-    tailPoly = snapOrthogonal45(tailPoly, false);
+    tailPoly = collapseOrthoCornerAntialiasing(tailPoly, false, scaleMm, upscaleFactor);
+    tailPoly = snapCadAngles(snapOrthogonal45(tailPoly, false), false, 1.5);
+    tailPoly = collapseOrthoCornerAntialiasing(tailPoly, false, scaleMm, upscaleFactor);
+  }
+  if (tailPoly.length >= 4) {
+    tailPoly = weldCornerVertices(tailPoly, false, maxMicroLenPx, minNeighborLenPx);
+    tailPoly = snapSharpApexIntersections(tailPoly, false, scaleMm, upscaleFactor);
+  }
+
+  // If closed and tailPoly + straightPieces[0] meet across the M seam, join them into one open
+  // polyline between adjArcs[last].pEnd and adjArcs[0].pStart so corners/collinear walls across M weld cleanly.
+  if (
+    closed &&
+    arcSpans.length >= 1 &&
+    tailPoly.length >= 2 &&
+    straightPieces[0].length >= 2 &&
+    Math.hypot(tailPoly[tailPoly.length - 1].x - straightPieces[0][0].x, tailPoly[tailPoly.length - 1].y - straightPieces[0][0].y) <=
+      Math.max(1.5, 0.8 * upscaleFactor)
+  ) {
+    let joined = [...tailPoly.slice(0, -1), ...straightPieces[0]];
+    joined = mergeCollinearSegments(joined, false, 3.0, Math.max(1.2, 0.5 * upscaleFactor));
+    if (angleSnap && joined.length >= 2) {
+      joined = collapseOrthoCornerAntialiasing(joined, false, scaleMm, upscaleFactor);
+      joined = snapCadAngles(snapOrthogonal45(joined, false), false, 1.5);
+      joined = collapseOrthoCornerAntialiasing(joined, false, scaleMm, upscaleFactor);
+      joined = mergeCollinearSegments(joined, false, 2.0, Math.max(0.85, 0.35 * upscaleFactor));
+    }
+    if (joined.length >= 4) {
+      joined = weldCornerVertices(joined, false, maxMicroLenPx, minNeighborLenPx);
+      joined = snapSharpApexIntersections(joined, false, scaleMm, upscaleFactor);
+    }
+    straightPieces[0] = joined;
+    rawPieces[0] = [...rawTail.slice(0, -1), ...rawPieces[0]];
+    tailPoly = [joined[0]];
+    rawTail = [rawTail[0]];
   }
 
   const adjArcs: Array<{
     pStart: Point;
     pEnd: Point;
+    pMid: Point;
+    cx: number;
+    cy: number;
     rTan: number;
     largeFlag: number;
     sweepFlag: number;
@@ -1567,118 +2145,263 @@ function buildPathWithArcs(
     const inSeg = straightPieces[idx];
     const outSeg = idx + 1 < straightPieces.length ? straightPieces[idx + 1] : tailPoly;
     const arcLen = perimeter(ptsWork.slice(span.startIdx, span.endIdx + 1), false);
-    const tan = enforceSlotArcTangency(
+    const pStartRaw = ptsWork[span.startIdx];
+    const pEndRaw = ptsWork[span.endIdx];
+    let tan = enforceSlotArcTangency(
       inSeg.length >= 2 ? inSeg : null,
       outSeg.length >= 2 ? outSeg : null,
-      ptsWork[span.startIdx],
-      ptsWork[span.endIdx],
+      pStartRaw,
+      pEndRaw,
       span.r,
       arcLen,
     );
+    const slotApplied =
+      Math.hypot(tan.pStart.x - pStartRaw.x, tan.pStart.y - pStartRaw.y) > 1e-4 ||
+      Math.hypot(tan.pEnd.x - pEndRaw.x, tan.pEnd.y - pEndRaw.y) > 1e-4 ||
+      Math.abs(tan.rTan - span.r) > 1e-3;
+    if (!slotApplied && span.totalSweep !== undefined) {
+      const snapLimit = Math.max(4, 2.5 * upscaleFactor);
+      const effInSeg = inSeg.length >= 2 ? inSeg : closed && idx === 0 && tailPoly.length >= 2 ? tailPoly : null;
+      const effOutSeg =
+        outSeg.length >= 2 ? outSeg : closed && idx === arcSpans.length - 1 && straightPieces[0].length >= 2 ? straightPieces[0] : null;
+      const pS = snapEndpointToCircle(pStartRaw, effInSeg, true, span.cx, span.cy, span.r, snapLimit);
+      const pE = snapEndpointToCircle(pEndRaw, effOutSeg, false, span.cx, span.cy, span.r, snapLimit);
+      const chord = Math.hypot(pE.x - pS.x, pE.y - pS.y);
+      tan = { pStart: pS, pEnd: pE, rTan: Math.max(span.r, chord * 0.5 + 1e-4) };
+    }
+
     if (inSeg.length >= 2) {
       inSeg[inSeg.length - 1] = tan.pStart;
       rawPieces[idx][rawPieces[idx].length - 1] = tan.pStart;
+    } else if (closed && idx === 0 && tailPoly.length >= 2) {
+      tailPoly[tailPoly.length - 1] = tan.pStart;
     }
     if (outSeg.length >= 2) {
       outSeg[0] = tan.pEnd;
       if (idx + 1 < rawPieces.length) rawPieces[idx + 1][0] = tan.pEnd;
       else rawTail[0] = tan.pEnd;
+    } else if (closed && idx === arcSpans.length - 1 && straightPieces[0].length >= 2) {
+      straightPieces[0][0] = tan.pEnd;
     }
 
     const pMid = ptsWork[Math.floor((span.startIdx + span.endIdx) / 2)];
-    const v1x = pMid.x - tan.pStart.x;
-    const v1y = pMid.y - tan.pStart.y;
-    const v2x = tan.pEnd.x - pMid.x;
-    const v2y = tan.pEnd.y - pMid.y;
-    const sweepFlag = v1x * v2y - v1y * v2x > 0 ? 1 : 0;
-    const largeFlag = arcLen > Math.PI * tan.rTan ? 1 : 0;
-    adjArcs.push({ ...tan, largeFlag, sweepFlag });
+    let sweepFlag: number;
+    let largeFlag: number;
+    if (span.totalSweep !== undefined) {
+      sweepFlag = span.totalSweep > 0 ? 1 : 0;
+      largeFlag = Math.abs(span.totalSweep) > Math.PI ? 1 : 0;
+    } else {
+      const v1x = pMid.x - tan.pStart.x;
+      const v1y = pMid.y - tan.pStart.y;
+      const v2x = tan.pEnd.x - pMid.x;
+      const v2y = tan.pEnd.y - pMid.y;
+      sweepFlag = v1x * v2y - v1y * v2x > 0 ? 1 : 0;
+      largeFlag = arcLen > Math.PI * tan.rTan ? 1 : 0;
+    }
+    adjArcs.push({ ...tan, pMid, cx: span.cx, cy: span.cy, largeFlag, sweepFlag });
   }
 
   let bezierCount = 0;
   let lineCount = 0;
+  let arcCount = 0;
+  let curFx = '';
+  let curFy = '';
+
+  const pushStraightPt = (cmds: string[], pt: Point) => {
+    const nx = formatCoord(pt.x * scaleMm, decimals);
+    const ny = formatCoord(pt.y * scaleMm, decimals);
+    if (nx === curFx && ny === curFy) return;
+    if (ny === curFy) cmds.push(`H${nx}`);
+    else if (nx === curFx) cmds.push(`V${ny}`);
+    else cmds.push(`L${nx} ${ny}`);
+    curFx = nx;
+    curFy = ny;
+    lineCount++;
+  };
+
   const emitNonArcPiece = (rawPiece: Point[], polyPiece: Point[], cmds: string[], skipLast = false) => {
     if (!allowBeziers || polyPiece.length <= 2) {
-      const limit = skipLast && polyPiece.length > 2 ? polyPiece.length - 1 : polyPiece.length;
+      const limit = skipLast && polyPiece.length >= 2 ? polyPiece.length - 1 : polyPiece.length;
       for (let k = 1; k < limit; k++) {
-        cmds.push(
-          `L${formatCoord(polyPiece[k].x * scaleMm, decimals)} ${formatCoord(polyPiece[k].y * scaleMm, decimals)}`,
-        );
-        lineCount++;
+        pushStraightPt(cmds, polyPiece[k]);
       }
       return;
     }
-    const fitted = fitCadNonArcSpan(rawPiece, false, epsilonPx, upscaleFactor, angleSnap);
+    const fitted = fitCadNonArcSpan(rawPiece, false, epsilonPx, upscaleFactor, angleSnap, undefined, scaleMm);
     if (fitted.ops.some((o) => o.kind === 'C') && !skipLast) {
       for (const op of fitted.ops) {
         if (op.kind === 'L') {
-          cmds.push(
-            `L${formatCoord(op.p.x * scaleMm, decimals)} ${formatCoord(op.p.y * scaleMm, decimals)}`,
-          );
-          lineCount++;
-        } else {
+          pushStraightPt(cmds, op.p);
+        } else if (op.kind === 'C') {
+          const nx = formatCoord(op.p.x * scaleMm, decimals);
+          const ny = formatCoord(op.p.y * scaleMm, decimals);
           cmds.push(
             `C${formatCoord(op.cp1.x * scaleMm, decimals)} ${formatCoord(op.cp1.y * scaleMm, decimals)} ` +
               `${formatCoord(op.cp2.x * scaleMm, decimals)} ${formatCoord(op.cp2.y * scaleMm, decimals)} ` +
-              `${formatCoord(op.p.x * scaleMm, decimals)} ${formatCoord(op.p.y * scaleMm, decimals)}`,
+              `${nx} ${ny}`,
           );
+          curFx = nx;
+          curFy = ny;
           bezierCount++;
         }
       }
     } else {
-      const limit = skipLast && polyPiece.length > 2 ? polyPiece.length - 1 : polyPiece.length;
+      const limit = skipLast && polyPiece.length >= 2 ? polyPiece.length - 1 : polyPiece.length;
       for (let k = 1; k < limit; k++) {
-        cmds.push(
-          `L${formatCoord(polyPiece[k].x * scaleMm, decimals)} ${formatCoord(polyPiece[k].y * scaleMm, decimals)}`,
-        );
-        lineCount++;
+        pushStraightPt(cmds, polyPiece[k]);
       }
     }
   };
 
+  const pushArc = (cmds: string[], a: (typeof adjArcs)[number]) => {
+    const rMm = formatCoord(a.rTan * scaleMm, decimals);
+    const chordMm = Math.hypot(a.pEnd.x - a.pStart.x, a.pEnd.y - a.pStart.y) * scaleMm;
+    if (chordMm < 0.02 && a.largeFlag === 1) {
+      const oppX = 2 * a.cx - a.pStart.x;
+      const oppY = 2 * a.cy - a.pStart.y;
+      const ox = formatCoord(oppX * scaleMm, decimals);
+      const oy = formatCoord(oppY * scaleMm, decimals);
+      const ex = formatCoord(a.pEnd.x * scaleMm, decimals);
+      const ey = formatCoord(a.pEnd.y * scaleMm, decimals);
+      cmds.push(`A${rMm} ${rMm} 0 0 ${a.sweepFlag} ${ox} ${oy}`);
+      cmds.push(`A${rMm} ${rMm} 0 0 ${a.sweepFlag} ${ex} ${ey}`);
+      curFx = ex;
+      curFy = ey;
+      arcCount += 2;
+    } else {
+      const ex = formatCoord(a.pEnd.x * scaleMm, decimals);
+      const ey = formatCoord(a.pEnd.y * scaleMm, decimals);
+      cmds.push(`A${rMm} ${rMm} 0 ${a.largeFlag} ${a.sweepFlag} ${ex} ${ey}`);
+      curFx = ex;
+      curFy = ey;
+      arcCount++;
+    }
+  };
+
+  const cmds: string[] = [];
   const firstPt = straightPieces[0][0] ?? ptsWork[0];
-  const cmds: string[] = [
-    `M${formatCoord(firstPt.x * scaleMm, decimals)} ${formatCoord(firstPt.y * scaleMm, decimals)}`,
-  ];
+  curFx = formatCoord(firstPt.x * scaleMm, decimals);
+  curFy = formatCoord(firstPt.y * scaleMm, decimals);
+  cmds.push(`M${curFx} ${curFy}`);
   for (let idx = 0; idx < adjArcs.length; idx++) {
     emitNonArcPiece(rawPieces[idx], straightPieces[idx], cmds, false);
-    const a = adjArcs[idx];
-    const rMm = formatCoord(a.rTan * scaleMm, decimals);
-    cmds.push(
-      `A${rMm} ${rMm} 0 ${a.largeFlag} ${a.sweepFlag} ${formatCoord(a.pEnd.x * scaleMm, decimals)} ${formatCoord(a.pEnd.y * scaleMm, decimals)}`,
-    );
+    pushArc(cmds, adjArcs[idx]);
   }
   if (tailPoly.length >= 2) {
-    emitNonArcPiece(rawTail, tailPoly, cmds, closed && tailPoly.length > 2);
+    const closesToStart =
+      closed &&
+      Math.hypot(tailPoly[tailPoly.length - 1].x - firstPt.x, tailPoly[tailPoly.length - 1].y - firstPt.y) <=
+        Math.max(1.5, 0.8 * upscaleFactor);
+    emitNonArcPiece(rawTail, tailPoly, cmds, closesToStart);
   }
   if (closed) {
     cmds.push('Z');
-    lineCount++;
+    // Count final closure only if current cursor is meaningfully distinct from start
+    const startX = formatCoord(firstPt.x * scaleMm, decimals);
+    const startY = formatCoord(firstPt.y * scaleMm, decimals);
+    if (curFx !== startX || curFy !== startY) {
+      lineCount++;
+    }
   }
-  return { d: cmds.join(''), arcCount: adjArcs.length, bezierCount, lineCount };
+  return { d: cmds.join(''), arcCount, bezierCount, lineCount };
 }
 
 // ==============================================================================
 // Polygonal / Architectural Fretwork Mode (Zero Beziers, Crisp Straight + Arcs)
 // ==============================================================================
 
-function vectorizePolygonalFretworkMode(
-  preprocessed: CncPreprocessResult,
+function isLoopContainedIn(
+  innerPts: Point[],
+  outer: { pts: Point[]; minX: number; maxX: number; minY: number; maxY: number },
+): boolean {
+  if (innerPts.length === 0) return false;
+  const step = Math.max(1, Math.floor(innerPts.length / 8));
+  let checked = 0;
+  let insideCount = 0;
+  for (let k = 0; k < innerPts.length && checked < 8; k += step) {
+    const p = innerPts[k];
+    if (p.x >= outer.minX && p.x <= outer.maxX && p.y >= outer.minY && p.y <= outer.maxY) {
+      if (pointInPolygon(p, outer.pts)) insideCount++;
+    }
+    checked++;
+  }
+  return checked > 0 && insideCount * 2 >= checked;
+}
+
+interface OrderedContourLoop {
+  pts: Point[];
+  area: number;
+  bboxArea: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  isOuter: boolean;
+  parentIdx: number;
+  isTextRow: boolean;
+}
+
+function pointToSegmentDistSq(p: Point, a: Point, b: Point): { dSq: number; closest: Point } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-8) {
+    return { dSq: (p.x - a.x) ** 2 + (p.y - a.y) ** 2, closest: a };
+  }
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq));
+  const cx = a.x + t * dx;
+  const cy = a.y + t * dy;
+  return { dSq: (p.x - cx) ** 2 + (p.y - cy) ** 2, closest: { x: cx, y: cy } };
+}
+
+function closestPointOnLoop(p: Point, loop: Point[]): { dist: number; closest: Point } {
+  let bestDSq = Infinity;
+  let bestPt = loop[0];
+  for (let i = 0; i < loop.length; i++) {
+    const a = loop[i];
+    const b = loop[(i + 1) % loop.length];
+    const hit = pointToSegmentDistSq(p, a, b);
+    if (hit.dSq < bestDSq) {
+      bestDSq = hit.dSq;
+      bestPt = hit.closest;
+    }
+  }
+  return { dist: Math.sqrt(bestDSq), closest: bestPt };
+}
+
+export function collapseDoubleWallPocketPair(
+  outerPts: Point[],
+  innerPts: Point[],
+  outerArea: number,
+  innerArea: number,
   scaleMm: number,
+): Point[] | null {
+  if (outerPts.length < 4 || innerPts.length < 4) return null;
+  if (innerArea / Math.max(1e-6, outerArea) <= 0.72) return null;
+
+  const sampleStep = Math.max(1, Math.floor(innerPts.length / 48));
+  let sumDist = 0;
+  let samples = 0;
+  for (let i = 0; i < innerPts.length; i += sampleStep) {
+    sumDist += closestPointOnLoop(innerPts[i], outerPts).dist;
+    samples++;
+  }
+  if (samples === 0) return null;
+  const meanOffsetMm = (sumDist / samples) * scaleMm;
+  if (meanOffsetMm >= 0.45) return null;
+
+  // Compute exact midline loop by averaging each outer vertex with its closest inner boundary point
+  return outerPts.map((p) => {
+    const hit = closestPointOnLoop(p, innerPts);
+    return { x: (p.x + hit.closest.x) * 0.5, y: (p.y + hit.closest.y) * 0.5 };
+  });
+}
+
+function extractOrderedContainmentLoops(
+  preprocessed: CncPreprocessResult,
   minAreaPx2: number,
-  decimals: number,
-  polygonalTolMm: number,
-  angleSnap: boolean,
-  snapHoleDiameters: boolean,
-): {
-  outerCircles: CncCircle[];
-  outerPaths: CncPath[];
-  pocketCircles: CncCircle[];
-  pocketPaths: CncPath[];
-  arcCount: number;
-  lineCount: number;
-  filteredNoiseCount: number;
-} {
+  scaleMm = 0,
+): { loops: OrderedContourLoop[]; filteredNoiseCount: number } {
   const rawContours = findSubpixelContours(
     preprocessed.inkField,
     preprocessed.width,
@@ -1690,9 +2413,10 @@ function vectorizePolygonalFretworkMode(
   const minAreaUpscaled = Math.max(4, minAreaPx2 * preprocessed.upscaleFactor * preprocessed.upscaleFactor);
   const minPerimUpscaled = Math.max(8, 2.8 * Math.sqrt(minAreaUpscaled));
 
-  interface LoopItem {
+  interface RawLoop {
     pts: Point[];
     area: number;
+    bboxArea: number;
     minX: number;
     maxX: number;
     minY: number;
@@ -1700,7 +2424,7 @@ function vectorizePolygonalFretworkMode(
   }
 
   let filteredNoiseCount = 0;
-  const loops: LoopItem[] = [];
+  const candidateLoops: RawLoop[] = [];
   for (const pts of rawContours) {
     const perim = perimeter(pts, true);
     const area = polygonArea(pts);
@@ -1718,72 +2442,587 @@ function vectorizePolygonalFretworkMode(
       if (p.y < minY) minY = p.y;
       if (p.y > maxY) maxY = p.y;
     }
-    loops.push({ pts, area, minX, maxX, minY, maxY });
+    candidateLoops.push({
+      pts,
+      area,
+      bboxArea: (maxX - minX) * (maxY - minY),
+      minX,
+      maxX,
+      minY,
+      maxY,
+    });
   }
 
-  // Classify hierarchical depth: depth % 2 === 0 -> outer_perimeter, depth % 2 === 1 -> inner_pockets
-  loops.sort((a, b) => b.area - a.area);
+  // Exclude full-image canvas border artifact when interior contours exist
+  const loops =
+    candidateLoops.length > 1
+      ? candidateLoops.filter((l) => {
+          if (isCanvasBorderArtifact(l.minX, l.maxX, l.minY, l.maxY, preprocessed.width, preprocessed.height)) {
+            filteredNoiseCount++;
+            return false;
+          }
+          return true;
+        })
+      : candidateLoops;
+
+  // Sort largest enclosing bounding-box contour first
+  loops.sort((a, b) => b.bboxArea - a.bboxArea || b.area - a.area);
   const depths = new Int32Array(loops.length);
+  const rawParents = new Int32Array(loops.length).fill(-1);
   for (let i = 0; i < loops.length; i++) {
-    const probe = loops[i].pts[0];
     let depth = 0;
     for (let j = 0; j < i; j++) {
-      const cand = loops[j];
-      if (
-        probe.x < cand.minX ||
-        probe.x > cand.maxX ||
-        probe.y < cand.minY ||
-        probe.y > cand.maxY
-      ) {
-        continue;
+      if (isLoopContainedIn(loops[i].pts, loops[j])) {
+        depth++;
+        rawParents[i] = j;
       }
-      if (pointInPolygon(probe, cand.pts)) depth++;
     }
     depths[i] = depth;
   }
 
-  const maxOuterArea = loops.find((_, idx) => depths[idx] % 2 === 0)?.area ?? 0;
+  // Horizontal Text Row Protection runs BEFORE area-ratio pruning so small subtext characters survive
+  const textRowIndices =
+    scaleMm > 0
+      ? detectHorizontalTextRowIndices(
+          loops.map((l, idx) => ({
+            minX: l.minX,
+            maxX: l.maxX,
+            minY: l.minY,
+            maxY: l.maxY,
+            isOuter: depths[idx] === 0,
+          })),
+          scaleMm,
+          preprocessed.upscaleFactor,
+        )
+      : new Set<number>();
+
+  // Every closed contour spatially contained inside a larger contour MUST be an interior pocket (depths[i] >= 1 -> isOuter = false)
+  const maxOuterArea = loops.find((_, idx) => depths[idx] === 0)?.area ?? 0;
+  const origToOrdered = new Int32Array(loops.length).fill(-1);
+  const ordered: OrderedContourLoop[] = [];
+  for (let i = 0; i < loops.length; i++) {
+    const item = loops[i];
+    const isOuter = depths[i] === 0;
+    const isProtectedOuter = isOuter && textRowIndices.has(i);
+    if (isOuter && !isProtectedOuter && maxOuterArea > 0 && item.area < maxOuterArea * 0.015 && loops.length > 4) {
+      filteredNoiseCount++;
+      continue;
+    }
+    const mappedParent = rawParents[i] >= 0 ? origToOrdered[rawParents[i]] : -1;
+    const parentIsTextRow = mappedParent >= 0 ? ordered[mappedParent].isTextRow : false;
+    origToOrdered[i] = ordered.length;
+    ordered.push({
+      ...item,
+      isOuter,
+      parentIdx: mappedParent,
+      isTextRow: isProtectedOuter || parentIsTextRow,
+    });
+  }
+
+  return { loops: ordered, filteredNoiseCount };
+}
+
+function vectorizePolygonalFretworkMode(
+  preprocessed: CncPreprocessResult,
+  scaleMm: number,
+  minAreaPx2: number,
+  decimals: number,
+  polygonalTolMm: number,
+  angleSnap: boolean,
+  snapHoleDiameters: boolean,
+  autoGridSnap = true,
+  isLineArt = false,
+  _estimatedStrokeWidthMm = 0,
+  hollowStrokeDetection = true,
+): {
+  outerCircles: CncCircle[];
+  outerPaths: CncPath[];
+  pocketCircles: CncCircle[];
+  pocketPaths: CncPath[];
+  centerlinePaths: CncPath[];
+  arcCount: number;
+  bezierCount: number;
+  lineCount: number;
+  dedupedSegments: number;
+  filteredNoiseCount: number;
+  autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
+  hollowTextDetected: boolean;
+} {
+  const { loops, filteredNoiseCount: initialFiltered } = extractOrderedContainmentLoops(
+    preprocessed,
+    minAreaPx2,
+    scaleMm,
+  );
+  let filteredNoiseCount = initialFiltered;
+
+  // Hollow-Stroke / Double-Wall Detection (toggleable)
+  const hollowInfo = hollowStrokeDetection
+    ? detectHollowOutlinedStrokes(loops, scaleMm)
+    : {
+        isHollowOutlined: false,
+        hollowOuterIndices: [] as number[],
+        suppressedIndices: new Set<number>(),
+        collapsedMidlines: new Map<number, Point[]>(),
+        meanWallOffsetMm: 0,
+      };
+  const maxOuterAreaMm2 =
+    loops.reduce((mx, l) => (l.isOuter && l.area > mx ? l.area : mx), 0) * scaleMm * scaleMm;
+  const hasLargerOuter = maxOuterAreaMm2 >= 25.0;
+
+  // Build immediate containment tree for concentric double-wall pocket collapse & parent stroke thickness estimation
+  const childrenOf: number[][] = Array.from({ length: loops.length }, () => []);
+  for (let i = 0; i < loops.length; i++) {
+    if (loops[i].parentIdx >= 0) {
+      childrenOf[loops[i].parentIdx].push(i);
+    }
+  }
+  const hollowDescendantSet = new Set<number>();
+  if (hollowInfo.isHollowOutlined) {
+    const q = [...hollowInfo.hollowOuterIndices];
+    while (q.length > 0) {
+      const cur = q.pop()!;
+      if (hollowDescendantSet.has(cur)) continue;
+      hollowDescendantSet.add(cur);
+      for (const c of childrenOf[cur]) q.push(c);
+    }
+  }
+  const skipLoop = new Array<boolean>(loops.length).fill(false);
 
   const outerCircles: CncCircle[] = [];
   const outerPaths: CncPath[] = [];
-  const pocketCircles: CncCircle[] = [];
+  let pocketCircles: CncCircle[] = [];
   const pocketPaths: CncPath[] = [];
+  const rawCenterlines: CncPath[] = [];
   let arcCount = 0;
+  let bezierCount = 0;
   let lineCount = 0;
 
   const epsPx = Math.max(
     polygonalTolMm / Math.max(1e-5, scaleMm),
     1.15 * preprocessed.upscaleFactor,
   );
+  const maxMicroLenPx = Math.max(
+    0.35 / Math.max(1e-5, scaleMm),
+    Math.min(0.85 / Math.max(1e-5, scaleMm), 5.2 * preprocessed.upscaleFactor),
+  );
+  const minNeighborLenPx = Math.max(6.0 * preprocessed.upscaleFactor, 1.5 / Math.max(1e-5, scaleMm));
 
   interface PendingPoly {
     pts: Point[];
     isOuter: boolean;
     layer: CncLayerName;
+    isTypography?: boolean;
   }
   const pendingPolys: PendingPoly[] = [];
 
   for (let i = 0; i < loops.length; i++) {
-    const isOuter = depths[i] % 2 === 0;
+    const suppressedByHollow = hollowInfo.suppressedIndices.has(i);
+    if (skipLoop[i] || suppressedByHollow) {
+      if (suppressedByHollow) filteredNoiseCount++;
+      continue;
+    }
     const item = loops[i];
-    // Prune tiny detached outermost border specks beside a dominant fretwork perimeter (never delete interior depth>=2 glyphs)
-    if (depths[i] === 0 && maxOuterArea > 0 && item.area < maxOuterArea * 0.015 && loops.length > 4) {
+    const isOuter = item.isOuter;
+    let workingPts = hollowInfo.collapsedMidlines.get(i) ?? item.pts;
+    const hasCollapsedMidline = hollowInfo.collapsedMidlines.has(i);
+    let workingArea = hasCollapsedMidline ? polygonArea(workingPts) : item.area;
+
+    // Non-line-art fretwork panels preserve concentric double-wall pocket collapse;
+    // CAD line-art Contour View renders BOTH outer and inner boundary walls intact.
+    if (!isLineArt && !isOuter && childrenOf[i].length === 1 && !hasCollapsedMidline) {
+      const cIdx = childrenOf[i][0];
+      if (childrenOf[cIdx].length === 0) {
+        const midPts = collapseDoubleWallPocketPair(
+          item.pts,
+          loops[cIdx].pts,
+          item.area,
+          loops[cIdx].area,
+          scaleMm,
+        );
+        if (midPts) {
+          workingPts = midPts;
+          workingArea = polygonArea(midPts);
+          skipLoop[cIdx] = true;
+          filteredNoiseCount++;
+        }
+      }
+    }
+
+    let parentStrokeMm: number | undefined;
+    if (!isOuter && item.parentIdx >= 0) {
+      const parent = loops[item.parentIdx];
+      const childSumArea = childrenOf[item.parentIdx].reduce((s, c) => s + loops[c].area, 0);
+      const childSumPerim = childrenOf[item.parentIdx].reduce(
+        (s, c) => s + perimeter(loops[c].pts, true),
+        0,
+      );
+      const solidInkArea = Math.max(1, parent.area - childSumArea);
+      const totalPerim = Math.max(1e-5, perimeter(parent.pts, true) + childSumPerim);
+      parentStrokeMm = ((2 * solidInkArea) / totalPerim) * scaleMm;
+    }
+
+    // Small-Glyph / Micro-Feature Guard: protect text-row glyphs & suppress tiny <0.35mm counters
+    if (
+      isMicroFeatureLoop(workingPts, workingArea, scaleMm, isOuter, hasLargerOuter, {
+        isProtectedText: item.isTextRow,
+        parentStrokeMm,
+        isHollowText: hollowInfo.isHollowOutlined,
+      })
+    ) {
       filteredNoiseCount++;
       continue;
     }
 
+    const isTypography = item.isTextRow || (hollowInfo.isHollowOutlined && hollowDescendantSet.has(i));
     const layer: CncLayerName = isOuter ? 'outer_perimeter' : 'inner_pockets';
     const winding: 'ccw' | 'cw' = isOuter ? 'ccw' : 'cw';
+    const loopEpsPx = simplifySmallGlyphEps(workingPts, workingArea, scaleMm, epsPx);
 
-    const smoothPoly = approxPolyDp(item.pts, true, Math.max(0.55, 0.35 * preprocessed.upscaleFactor));
+    const smoothPoly = approxPolyDp(workingPts, true, Math.max(0.85, 0.65 * preprocessed.upscaleFactor));
     const smoothArea = polygonArea(smoothPoly);
     const smoothPerim = perimeter(smoothPoly, true);
     const circularity =
       smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
 
-    if (circularity > 0.94) {
+    if (circularity > 0.82) {
+      const fit = fitCircleTaubin(workingPts);
+      if (
+        fit &&
+        fit.r >= 4 &&
+        fit.maxError <= Math.max(1.4, fit.r * 0.032) &&
+        fit.rmsError <= Math.max(0.85, fit.r * 0.015)
+      ) {
+        let rMm = fit.r * scaleMm;
+        if (snapHoleDiameters && !isOuter) {
+          rMm = snapMetricHoleDiameter(rMm, 0.15).radiusMm;
+        }
+        const circle: CncCircle = {
+          cx: fit.cx * scaleMm,
+          cy: fit.cy * scaleMm,
+          r: rMm,
+          layer,
+          ...(isTypography ? { isTypography: true } : {}),
+        };
+        if (isOuter) outerCircles.push(circle);
+        else pocketCircles.push(circle);
+        continue;
+      }
+    }
+
+    const loopAllowBeziers = !hollowInfo.isHollowOutlined && !item.isTextRow;
+    const built = buildPathWithArcs(
+      workingPts,
+      true,
+      scaleMm,
+      loopEpsPx,
+      preprocessed.upscaleFactor,
+      decimals,
+      angleSnap,
+      winding,
+      loopAllowBeziers,
+    );
+    if (built.polyPoints && built.polyPoints.length >= 3) {
+      pendingPolys.push({ pts: built.polyPoints, isOuter, layer, isTypography });
+    } else {
+      arcCount += built.arcCount;
+      bezierCount += built.bezierCount;
+      lineCount += built.lineCount;
+      if (built.d) {
+        const pathObj: CncPath = {
+          d: built.d,
+          layer,
+          ...(isTypography ? { isTypography: true } : {}),
+        };
+        if (isOuter) outerPaths.push(pathObj);
+        else pocketPaths.push(pathObj);
+      }
+    }
+  }
+
+  let autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null = null;
+
+  if (pendingPolys.length > 0 || (autoGridSnap && pocketCircles.length >= 4)) {
+    const aligned =
+      pendingPolys.length > 0
+        ? alignGlobalCollinearPolygons(
+            pendingPolys.map((p) => ({ pts: p.pts, closed: true })),
+            scaleMm,
+            angleSnap,
+            Math.max(4.0, 2.0 * preprocessed.upscaleFactor),
+          ).map((pts) => {
+            const deBeveled = angleSnap
+              ? collapseOrthoCornerAntialiasing(pts, true, scaleMm, preprocessed.upscaleFactor)
+              : pts;
+            return snapSharpApexIntersections(
+              weldCornerVertices(deBeveled, true, maxMicroLenPx, minNeighborLenPx),
+              true,
+              scaleMm,
+              preprocessed.upscaleFactor,
+            );
+          })
+        : [];
+
+    const outerIndices: number[] = [];
+    const pocketIndices: number[] = [];
+    for (let i = 0; i < pendingPolys.length; i++) {
+      if (pendingPolys[i].isOuter) outerIndices.push(i);
+      else pocketIndices.push(i);
+    }
+
+    let pocketPolys = pocketIndices.map((idx) => aligned[idx]);
+
+    if (autoGridSnap) {
+      const grid = detectPeriodicGrid(
+        preprocessed.binaryMask,
+        preprocessed.width,
+        preprocessed.height,
+        scaleMm,
+      );
+      if (grid) {
+        autoGridDetected = {
+          cols: grid.cols,
+          rows: grid.rows,
+          dxMm: Number(formatCoord(grid.dxMm, 2)),
+          dyMm: Number(formatCoord(grid.dyMm, 2)),
+        };
+        const snappedGrid = snapPeriodicGridPolygons(grid, pocketPolys, pocketCircles);
+        pocketPolys = snappedGrid.pocketPolys;
+        pocketCircles = snappedGrid.pocketCircles;
+      }
+    }
+
+    for (const oi of outerIndices) {
+      const meta = pendingPolys[oi];
+      const resPoly = polygonToPathD(aligned[oi], scaleMm, true, decimals);
+      lineCount += resPoly.lineCount;
+      if (resPoly.d) {
+        outerPaths.push({
+          d: resPoly.d,
+          layer: meta.layer,
+          ...(meta.isTypography ? { isTypography: true } : {}),
+        });
+      }
+    }
+    for (let pi = 0; pi < pocketPolys.length; pi++) {
+      const meta = pendingPolys[pocketIndices[pi]];
+      const resPoly = polygonToPathD(pocketPolys[pi], scaleMm, true, decimals);
+      lineCount += resPoly.lineCount;
+      if (resPoly.d) {
+        pocketPaths.push({
+          d: resPoly.d,
+          layer: meta.layer,
+          ...(meta.isTypography ? { isTypography: true } : {}),
+        });
+      }
+    }
+  }
+
+  const dedup = deduplicateCenterlinePaths(
+    [...outerPaths, ...pocketPaths],
+    rawCenterlines,
+    0.02,
+  );
+
+  return {
+    outerCircles,
+    outerPaths,
+    pocketCircles,
+    pocketPaths,
+    centerlinePaths: dedup.paths,
+    arcCount,
+    bezierCount,
+    lineCount,
+    dedupedSegments: dedup.dedupedCount,
+    filteredNoiseCount,
+    autoGridDetected,
+    hollowTextDetected: hollowInfo.isHollowOutlined,
+  };
+}
+
+// ==============================================================================
+// Organic / Botanical Curve Mode (Hard >45° Corners + 0.08mm G1 Cubic Beziers)
+// ==============================================================================
+
+function smoothOpenSpanPreservingEndpoints(span: Point[], passes = 3): Point[] {
+  if (span.length <= 4 || passes <= 0) return span;
+  let cur = span.map((p) => ({ x: p.x, y: p.y }));
+  for (let pass = 0; pass < passes; pass++) {
+    const nxt: Point[] = [cur[0]];
+    for (let i = 1; i < cur.length - 1; i++) {
+      nxt.push({
+        x: 0.25 * cur[i - 1].x + 0.5 * cur[i].x + 0.25 * cur[i + 1].x,
+        y: 0.25 * cur[i - 1].y + 0.5 * cur[i].y + 0.25 * cur[i + 1].y,
+      });
+    }
+    nxt.push(cur[cur.length - 1]);
+    cur = nxt;
+  }
+  return cur;
+}
+
+function fitOrganicClosedLoop(
+  rawPts: Point[],
+  scaleMm: number,
+  upscaleFactor: number,
+  decimals: number,
+  angleSnap: boolean,
+  desiredWinding: 'ccw' | 'cw',
+): { d: string; bezierCount: number; lineCount: number } {
+  const ordered = ensureWindingOrder(rawPts, desiredWinding);
+  const n = ordered.length;
+  if (n < 3) return { d: '', bezierCount: 0, lineCount: 0 };
+
+  const perim = perimeter(ordered, true);
+  const cornerWin = Math.max(8, Math.min(22, Math.max(5.5 * upscaleFactor, perim * 0.04)));
+  const corners = findSharpCorners(ordered, 45, true, cornerWin);
+
+  // Iterative Schneider G1 curve tolerance calibrated to 0.08 mm
+  const bezierTolPx = Math.max(0.85 * upscaleFactor, 0.08 / Math.max(1e-5, scaleMm));
+  const straightTolPx = Math.max(0.85 * upscaleFactor, 0.08 / Math.max(1e-5, scaleMm));
+
+  let startPt: Point;
+  const ops: FittedCurveOp[] = [];
+
+  if (corners.length === 0) {
+    // Smooth closed loop (e.g. smooth oval/petal): split into 2 antipodal spans with collinear G1 tangents
+    const smoothedLoop = smoothOpenSpanPreservingEndpoints(ordered, 2);
+    const half = Math.floor(n / 2);
+    const kSpan = Math.max(2, Math.min(8, Math.floor(n / 12)));
+    const t0 = unitVec(
+      smoothedLoop[kSpan].x - smoothedLoop[n - kSpan].x,
+      smoothedLoop[kSpan].y - smoothedLoop[n - kSpan].y,
+    );
+    const tHalf = unitVec(
+      smoothedLoop[(half + kSpan) % n].x - smoothedLoop[(half - kSpan + n) % n].x,
+      smoothedLoop[(half + kSpan) % n].y - smoothedLoop[(half - kSpan + n) % n].y,
+    );
+    startPt = smoothedLoop[0];
+    const h1 = smoothedLoop.slice(0, half + 1);
+    const h2 = [...smoothedLoop.slice(half), smoothedLoop[0]];
+    ops.push(...fitContourSegment(h1, bezierTolPx, 0, 3, [t0, { x: -tHalf.x, y: -tHalf.y }]));
+    ops.push(...fitContourSegment(h2, bezierTolPx, 0, 3, [tHalf, { x: -t0.x, y: -t0.y }]));
+  } else {
+    startPt = ordered[corners[0]];
+    for (let s = 0; s < corners.length; s++) {
+      const a = corners[s];
+      const b = corners[(s + 1) % corners.length];
+      const sub = b <= a ? [...ordered.slice(a), ...ordered.slice(0, b + 1)] : ordered.slice(a, b + 1);
+      if (sub.length < 2) continue;
+
+      let maxDev = 0;
+      for (let k = 1; k < sub.length - 1; k++) {
+        maxDev = Math.max(maxDev, perpendicularDistance(sub[k], sub[0], sub[sub.length - 1]));
+      }
+      if (maxDev <= straightTolPx) {
+        const endPt = angleSnap
+          ? snapOrthogonal45([sub[0], sub[sub.length - 1]], false)[1]
+          : sub[sub.length - 1];
+        ops.push({ kind: 'L', p: endPt });
+      } else {
+        const smoothSpan = smoothOpenSpanPreservingEndpoints(sub, 3);
+        const tanSpan = Math.max(2, Math.min(10, Math.floor(smoothSpan.length * 0.12)));
+        const t1 = unitVec(
+          smoothSpan[tanSpan].x - smoothSpan[0].x,
+          smoothSpan[tanSpan].y - smoothSpan[0].y,
+        );
+        const t2 = unitVec(
+          smoothSpan[smoothSpan.length - 1 - tanSpan].x - smoothSpan[smoothSpan.length - 1].x,
+          smoothSpan[smoothSpan.length - 1 - tanSpan].y - smoothSpan[smoothSpan.length - 1].y,
+        );
+        ops.push(...fitContourSegment(smoothSpan, bezierTolPx, 0, 3, [t1, t2]));
+      }
+    }
+  }
+
+  if (ops.length === 0) return { d: '', bezierCount: 0, lineCount: 0 };
+
+  let curFx = formatCoord(startPt.x * scaleMm, decimals);
+  let curFy = formatCoord(startPt.y * scaleMm, decimals);
+  const cmds: string[] = [`M${curFx} ${curFy}`];
+  let bezierCount = 0;
+  let lineCount = 0;
+
+  for (const op of ops) {
+    if (op.kind === 'L') {
+      const nx = formatCoord(op.p.x * scaleMm, decimals);
+      const ny = formatCoord(op.p.y * scaleMm, decimals);
+      if (nx === curFx && ny === curFy) continue;
+      if (ny === curFy) cmds.push(`H${nx}`);
+      else if (nx === curFx) cmds.push(`V${ny}`);
+      else cmds.push(`L${nx} ${ny}`);
+      curFx = nx;
+      curFy = ny;
+      lineCount++;
+    } else if (op.kind === 'A') {
+      const nx = formatCoord(op.p.x * scaleMm, decimals);
+      const ny = formatCoord(op.p.y * scaleMm, decimals);
+      const rStr = formatCoord(op.r * scaleMm, decimals);
+      cmds.push(`A${rStr} ${rStr} 0 ${op.largeFlag} ${op.sweepFlag} ${nx} ${ny}`);
+      curFx = nx;
+      curFy = ny;
+      lineCount++;
+    } else {
+      const nx = formatCoord(op.p.x * scaleMm, decimals);
+      const ny = formatCoord(op.p.y * scaleMm, decimals);
+      cmds.push(
+        `C${formatCoord(op.cp1.x * scaleMm, decimals)} ${formatCoord(op.cp1.y * scaleMm, decimals)} ` +
+          `${formatCoord(op.cp2.x * scaleMm, decimals)} ${formatCoord(op.cp2.y * scaleMm, decimals)} ` +
+          `${nx} ${ny}`,
+      );
+      curFx = nx;
+      curFy = ny;
+      bezierCount++;
+    }
+  }
+  cmds.push('Z');
+  lineCount++;
+  return { d: cmds.join(''), bezierCount, lineCount };
+}
+
+function vectorizeOrganicCurveMode(
+  preprocessed: CncPreprocessResult,
+  scaleMm: number,
+  minAreaPx2: number,
+  decimals: number,
+  angleSnap: boolean,
+  snapHoleDiameters: boolean,
+): {
+  outerCircles: CncCircle[];
+  outerPaths: CncPath[];
+  pocketCircles: CncCircle[];
+  pocketPaths: CncPath[];
+  bezierCount: number;
+  lineCount: number;
+  filteredNoiseCount: number;
+} {
+  const { loops, filteredNoiseCount } = extractOrderedContainmentLoops(preprocessed, minAreaPx2);
+
+  const outerCircles: CncCircle[] = [];
+  const outerPaths: CncPath[] = [];
+  const pocketCircles: CncCircle[] = [];
+  const pocketPaths: CncPath[] = [];
+  let bezierCount = 0;
+  let lineCount = 0;
+
+  for (const item of loops) {
+    const isOuter = item.isOuter;
+    const layer: CncLayerName = isOuter ? 'outer_perimeter' : 'inner_pockets';
+    const winding: 'ccw' | 'cw' = isOuter ? 'ccw' : 'cw';
+
+    const smoothPoly = approxPolyDp(item.pts, true, Math.max(0.85, 0.65 * preprocessed.upscaleFactor));
+    const smoothArea = polygonArea(smoothPoly);
+    const smoothPerim = perimeter(smoothPoly, true);
+    const circularity =
+      smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
+
+    if (circularity > 0.82) {
       const fit = fitCircleTaubin(item.pts);
-      if (fit && fit.maxError <= Math.max(1.2, fit.r * 0.035)) {
+      if (
+        fit &&
+        fit.r >= 4 &&
+        fit.maxError <= Math.max(1.4, fit.r * 0.032) &&
+        fit.rmsError <= Math.max(0.85, fit.r * 0.015)
+      ) {
         let rMm = fit.r * scaleMm;
         if (snapHoleDiameters && !isOuter) {
           rMm = snapMetricHoleDiameter(rMm, 0.15).radiusMm;
@@ -1800,44 +3039,19 @@ function vectorizePolygonalFretworkMode(
       }
     }
 
-    const built = buildPathWithArcs(
+    const res = fitOrganicClosedLoop(
       item.pts,
-      true,
       scaleMm,
-      epsPx,
       preprocessed.upscaleFactor,
       decimals,
       angleSnap,
       winding,
-      false, // Strictly zero Beziers in Polygonal / Fretwork mode
     );
-    if (built.polyPoints && built.polyPoints.length >= 3) {
-      pendingPolys.push({ pts: built.polyPoints, isOuter, layer });
-    } else {
-      arcCount += built.arcCount;
-      lineCount += built.lineCount;
-      if (built.d) {
-        if (isOuter) outerPaths.push({ d: built.d, layer });
-        else pocketPaths.push({ d: built.d, layer });
-      }
-    }
-  }
-
-  if (pendingPolys.length > 0) {
-    const aligned = alignGlobalCollinearPolygons(
-      pendingPolys.map((p) => ({ pts: p.pts, closed: true })),
-      scaleMm,
-      angleSnap,
-      Math.max(4.0, 2.0 * preprocessed.upscaleFactor),
-    );
-    for (let i = 0; i < pendingPolys.length; i++) {
-      const meta = pendingPolys[i];
-      const resPoly = polygonToPathD(aligned[i], scaleMm, true, decimals);
-      lineCount += resPoly.lineCount;
-      if (resPoly.d) {
-        if (meta.isOuter) outerPaths.push({ d: resPoly.d, layer: meta.layer });
-        else pocketPaths.push({ d: resPoly.d, layer: meta.layer });
-      }
+    bezierCount += res.bezierCount;
+    lineCount += res.lineCount;
+    if (res.d) {
+      if (isOuter) outerPaths.push({ d: res.d, layer });
+      else pocketPaths.push({ d: res.d, layer });
     }
   }
 
@@ -1846,7 +3060,7 @@ function vectorizePolygonalFretworkMode(
     outerPaths,
     pocketCircles,
     pocketPaths,
-    arcCount,
+    bezierCount,
     lineCount,
     filteredNoiseCount,
   };
@@ -1907,6 +3121,41 @@ function matchDpIndices(pts: Point[], poly: Point[]): number[] {
   return matched;
 }
 
+function fitHybridCurveSpanOps(
+  subSpan: Point[],
+  curveFitTol: number,
+  upscaleFactor: number,
+  scaleMm: number,
+): FittedCurveOp[] {
+  if (subSpan.length < 2) return [];
+  const spanLenMm = perimeter(subSpan, false) * scaleMm;
+  if (spanLenMm < 0.45 && subSpan.length <= 10) {
+    return [{ kind: 'L', p: subSpan[subSpan.length - 1] }];
+  }
+  const minArcRadiusPx = Math.max(10, 4.5 * upscaleFactor);
+  const arcMaxErrPx = Math.min(
+    2.4 * upscaleFactor,
+    Math.max(0.95 * upscaleFactor, 0.06 / Math.max(1e-5, scaleMm)),
+  );
+  if (subSpan.length >= 5) {
+    const arcHit = fitOpenArcBetweenCorners(
+      subSpan,
+      0,
+      subSpan.length - 1,
+      minArcRadiusPx,
+      arcMaxErrPx,
+      upscaleFactor,
+    );
+    if (arcHit && arcHit.startIdx === 0 && arcHit.endIdx === subSpan.length - 1) {
+      const sweepFlag = arcHit.totalSweep > 0 ? 1 : 0;
+      const largeFlag = Math.abs(arcHit.totalSweep) > Math.PI ? 1 : 0;
+      return [{ kind: 'A', r: arcHit.r, largeFlag, sweepFlag, p: subSpan[subSpan.length - 1] }];
+    }
+  }
+  const smoothed = smoothOpenSpanPreservingEndpoints(subSpan, 5);
+  return fitContourSegment(smoothed, curveFitTol, 0, 4);
+}
+
 export function fitClosedContourHybrid(
   pts: Point[],
   scaleMm: number,
@@ -1922,9 +3171,14 @@ export function fitClosedContourHybrid(
   const circularity =
     smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
 
-  if (circularity > 0.935 && findSharpCorners(pts, 25, true).length === 0) {
+  if (circularity > 0.88 && findSharpCorners(pts, 35, true).length === 0) {
     const fit = fitCircleTaubin(pts);
-    if (fit && fit.r >= 4 && fit.maxError <= Math.max(1.3, fit.r * 0.02)) {
+    if (
+      fit &&
+      fit.r >= 4 &&
+      fit.maxError <= Math.max(1.4, fit.r * 0.025) &&
+      fit.rmsError <= Math.max(0.85, fit.r * 0.015)
+    ) {
       const cx = fit.cx * scaleMm;
       const cy = fit.cy * scaleMm;
       const r = fit.r * scaleMm;
@@ -1941,10 +3195,15 @@ export function fitClosedContourHybrid(
     }
   }
 
-  const dpTol = Math.max(0.5, 0.2 * upscaleFactor);
-  const straightMaxDev = Math.max(0.85, 0.4 * upscaleFactor);
-  const straightChordMin = Math.max(6, 3 * upscaleFactor);
-  const curveFitTol = Math.max(0.65, 0.35 * upscaleFactor);
+  const dpTol = simplifySmallGlyphEps(
+    pts,
+    smoothArea,
+    scaleMm,
+    Math.max(0.5, 0.2 * upscaleFactor),
+  );
+  const straightMaxDev = Math.max(0.55, 0.25 * upscaleFactor);
+  const straightChordMin = Math.max(12, 1.0 / Math.max(1e-5, scaleMm));
+  const curveFitTol = Math.max(1.5 * upscaleFactor, 0.06 / Math.max(1e-5, scaleMm));
 
   const dpPoly = approxPolyDp(pts, true, dpTol);
   const indices = matchDpIndices(pts, dpPoly);
@@ -1974,7 +3233,7 @@ export function fitClosedContourHybrid(
       }
       const cosT = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (l1 * l2)));
       const turnDeg = (Math.acos(cosT) * 180) / Math.PI;
-      if (turnDeg < 3.5) {
+      if (turnDeg < 4.0) {
         const sub = sliceCyclic(pts, prevIdx, nextIdx);
         let maxDev = 0;
         for (let si = 1; si < sub.length - 1; si++) {
@@ -2027,10 +3286,11 @@ export function fitClosedContourHybrid(
     const meanSigned = interiorCount > 0 ? Math.abs(sumSigned / interiorCount) : 0;
     const inTurn = turnBetween(k - 1, k);
     const outTurn = turnBetween(k, k + 1);
+    const hasCornerEnds = inTurn >= 25 && outTurn >= 25;
     if (
       maxDev <= straightMaxDev &&
-      meanSigned <= Math.max(0.22, 0.14 * upscaleFactor) &&
-      (chordLen >= Math.max(24, 10 * upscaleFactor) || inTurn >= 18 || outTurn >= 18)
+      meanSigned <= Math.max(0.12, 0.06 * upscaleFactor) &&
+      (hasCornerEnds || (chordLen >= Math.max(45, 3.5 / Math.max(1e-5, scaleMm)) && inTurn >= 15 && outTurn >= 15))
     ) {
       isStraight[k] = true;
     }
@@ -2061,14 +3321,14 @@ export function fitClosedContourHybrid(
 
       let runEnd = k;
       let steps = 0;
-      while (!isStraight[runEnd] && steps < 4) {
+      while (!isStraight[runEnd] && steps < 5) {
         runEnd = (runEnd + 1) % cm;
         steps++;
       }
-      if (!isStraight[runEnd] || runEnd === prevK || steps >= 4) continue;
+      if (!isStraight[runEnd] || runEnd === prevK || steps >= 5) continue;
 
-      const maxCornerGapLen = Math.max(9, 4.5 * upscaleFactor);
-      const maxCornerSnapDist = Math.max(6, 3.0 * upscaleFactor);
+      const maxCornerGapLen = Math.max(14, 7.0 * upscaleFactor);
+      const maxCornerSnapDist = Math.max(10, 5.0 * upscaleFactor);
       const pGapStart = snappedPts[k];
       const pGapEnd = snappedPts[runEnd];
       const gapPts = sliceCyclic(pts, indices[k], indices[runEnd]);
@@ -2132,28 +3392,34 @@ export function fitClosedContourHybrid(
     }
   }
 
-  const cornerWin = Math.max(3.5, Math.min(14, 3.2 * upscaleFactor));
-  const sharpCorners = new Set<number>(findSharpCorners(pts, 25, true, cornerWin));
+  const cornerWin = Math.max(8, Math.min(18, 4.5 * upscaleFactor));
+  const sharpCorners = new Set<number>(
+    findSharpCorners(pts, CORNER_ANGLE_DEG_THRESHOLD, true, cornerWin),
+  );
   const anyStraight = isStraight.some(Boolean);
 
   const rawOps: FittedCurveOp[] = [];
   let startPt: Point;
 
   if (!anyStraight && sharpCorners.size === 0) {
+    const smoothedLoop = smoothOpenSpanPreservingEndpoints(pts, 5);
     const half = Math.floor(n / 2);
     const kSpan = Math.max(1, Math.min(4, Math.floor(n / 12)));
-    const t0 = unitVec(pts[kSpan].x - pts[n - kSpan].x, pts[kSpan].y - pts[n - kSpan].y);
-    const tHalf = unitVec(
-      pts[(half + kSpan) % n].x - pts[(half - kSpan + n) % n].x,
-      pts[(half + kSpan) % n].y - pts[(half - kSpan + n) % n].y,
+    const t0 = unitVec(
+      smoothedLoop[kSpan].x - smoothedLoop[n - kSpan].x,
+      smoothedLoop[kSpan].y - smoothedLoop[n - kSpan].y,
     );
-    startPt = pts[0];
+    const tHalf = unitVec(
+      smoothedLoop[(half + kSpan) % n].x - smoothedLoop[(half - kSpan + n) % n].x,
+      smoothedLoop[(half + kSpan) % n].y - smoothedLoop[(half - kSpan + n) % n].y,
+    );
+    startPt = smoothedLoop[0];
     rawOps.push(
-      ...fitContourSegment(pts.slice(0, half + 1), curveFitTol, 0, 6, [
+      ...fitContourSegment(smoothedLoop.slice(0, half + 1), curveFitTol, 0, 4, [
         t0,
         { x: -tHalf.x, y: -tHalf.y },
       ]),
-      ...fitContourSegment([...pts.slice(half), pts[0]], curveFitTol, 0, 6, [
+      ...fitContourSegment([...smoothedLoop.slice(half), smoothedLoop[0]], curveFitTol, 0, 4, [
         tHalf,
         { x: -t0.x, y: -t0.y },
       ]),
@@ -2168,7 +3434,7 @@ export function fitClosedContourHybrid(
       const a = cornersRot[ci];
       const b = cornersRot[(ci + 1) % cornersRot.length];
       const span = b > a ? ptsRot.slice(a, b + 1) : [...ptsRot.slice(a), ...ptsRot.slice(0, b + 1)];
-      rawOps.push(...fitContourSegment(span, curveFitTol, 0, 6));
+      rawOps.push(...fitHybridCurveSpanOps(span, curveFitTol, upscaleFactor, scaleMm));
     }
   } else {
     const firstS = isStraight.indexOf(true);
@@ -2180,6 +3446,7 @@ export function fitClosedContourHybrid(
 
     startPt = rotSnapped[0];
     let k = 0;
+    const minSplitMargin = Math.max(6, Math.round(4 * upscaleFactor));
     while (k < mAfter) {
       if (rotStraight[k]) {
         rawOps.push({ kind: 'L', p: rotSnapped[(k + 1) % mAfter] });
@@ -2195,14 +3462,14 @@ export function fitClosedContourHybrid(
           curvePts[0] = rotSnapped[runStartK];
           curvePts[curvePts.length - 1] = rotSnapped[runEndK];
           const internalSplits: number[] = [];
-          for (let pos = 4; pos < curvePts.length - 4; pos++) {
+          for (let pos = minSplitMargin; pos < curvePts.length - minSplitMargin; pos++) {
             const origIdx = (idxStart + pos) % n;
             if (sharpCorners.has(origIdx)) internalSplits.push(pos);
           }
           const splitBounds = [0, ...internalSplits, curvePts.length - 1];
           for (let si = 0; si < splitBounds.length - 1; si++) {
             const subSpan = curvePts.slice(splitBounds[si], splitBounds[si + 1] + 1);
-            rawOps.push(...fitContourSegment(subSpan, curveFitTol, 0, 6));
+            rawOps.push(...fitHybridCurveSpanOps(subSpan, curveFitTol, upscaleFactor, scaleMm));
           }
         }
       }
@@ -2237,6 +3504,7 @@ export function fitClosedContourHybrid(
   let curFy = formatCoord(startPt.y * scaleMm, decimals);
   const cmds: string[] = [`M${curFx} ${curFy}`];
   let bezierCount = 0;
+  let arcCount = 0;
   let lineCount = 0;
 
   for (const op of mergedOps) {
@@ -2250,6 +3518,14 @@ export function fitClosedContourHybrid(
       curFx = nx;
       curFy = ny;
       lineCount++;
+    } else if (op.kind === 'A') {
+      const nx = formatCoord(op.p.x * scaleMm, decimals);
+      const ny = formatCoord(op.p.y * scaleMm, decimals);
+      const rStr = formatCoord(op.r * scaleMm, decimals);
+      cmds.push(`A${rStr} ${rStr} 0 ${op.largeFlag} ${op.sweepFlag} ${nx} ${ny}`);
+      curFx = nx;
+      curFy = ny;
+      arcCount++;
     } else {
       const nx = formatCoord(op.p.x * scaleMm, decimals);
       const ny = formatCoord(op.p.y * scaleMm, decimals);
@@ -2264,7 +3540,7 @@ export function fitClosedContourHybrid(
     }
   }
   cmds.push('Z');
-  return { d: cmds.join(''), bezierCount, arcCount: 0, lineCount };
+  return { d: cmds.join(''), bezierCount, arcCount, lineCount };
 }
 
 function vectorizeSingleColorContours(
@@ -2276,6 +3552,7 @@ function vectorizeSingleColorContours(
   upscaleFactor: number,
   decimals: number,
 ): {
+  circles: CncCircle[];
   compoundPath: CncPath | null;
   bezierCount: number;
   arcCount: number;
@@ -2298,6 +3575,7 @@ function vectorizeSingleColorContours(
 
   if (validLoops.length === 0) {
     return {
+      circles: [],
       compoundPath: null,
       bezierCount: 0,
       arcCount: 0,
@@ -2308,6 +3586,22 @@ function vectorizeSingleColorContours(
   }
 
   const numLoops = validLoops.length;
+  const encCounts = new Int32Array(numLoops);
+  const hasChildHole = new Uint8Array(numLoops);
+  for (let i = 0; i < numLoops; i++) {
+    const probe = validLoops[i].pts[0];
+    let enc = 0;
+    for (let j = 0; j < numLoops; j++) {
+      if (i === j || validLoops[j].area <= validLoops[i].area) continue;
+      if (pointInPolygon(probe, validLoops[j].pts)) {
+        enc++;
+        hasChildHole[j] = 1;
+      }
+    }
+    encCounts[i] = enc;
+  }
+
+  const circles: CncCircle[] = [];
   const subpaths: string[] = [];
   let bezierCount = 0;
   let arcCount = 0;
@@ -2315,14 +3609,37 @@ function vectorizeSingleColorContours(
   let embeddedHoleCount = 0;
 
   for (let i = 0; i < numLoops; i++) {
-    const { pts, area } = validLoops[i];
-    const probe = pts[0];
-    let encCount = 0;
-    for (let j = 0; j < numLoops; j++) {
-      if (i === j || validLoops[j].area <= area) continue;
-      if (pointInPolygon(probe, validLoops[j].pts)) encCount++;
+    const { pts } = validLoops[i];
+    const isHole = encCounts[i] % 2 === 1;
+    if (isHole) embeddedHoleCount++;
+
+    // Isolated even-depth circular solids emit native <circle> primitives directly (0 path anchor nodes)
+    if (!isHole && !hasChildHole[i]) {
+      const smoothPoly = approxPolyDp(pts, true, Math.max(0.65, 0.35 * upscaleFactor));
+      const smoothArea = polygonArea(smoothPoly);
+      const smoothPerim = perimeter(smoothPoly, true);
+      const circularity =
+        smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
+      if (circularity > 0.88 && findSharpCorners(pts, 35, true).length === 0) {
+        const fit = fitCircleTaubin(pts);
+        if (
+          fit &&
+          fit.r >= 4 &&
+          fit.maxError <= Math.max(1.4, fit.r * 0.025) &&
+          fit.rmsError <= Math.max(0.85, fit.r * 0.015)
+        ) {
+          circles.push({
+            cx: fit.cx * scaleMm,
+            cy: fit.cy * scaleMm,
+            r: fit.r * scaleMm,
+            layer: 'outer_perimeter',
+            fill: fillHex,
+            stroke: 'none',
+          });
+          continue;
+        }
+      }
     }
-    if (encCount % 2 === 1) embeddedHoleCount++;
 
     const fitted = fitClosedContourHybrid(pts, scaleMm, decimals, upscaleFactor);
     if (fitted.d) {
@@ -2333,8 +3650,9 @@ function vectorizeSingleColorContours(
     }
   }
 
-  if (subpaths.length === 0) {
+  if (subpaths.length === 0 && circles.length === 0) {
     return {
+      circles: [],
       compoundPath: null,
       bezierCount: 0,
       arcCount: 0,
@@ -2345,13 +3663,17 @@ function vectorizeSingleColorContours(
   }
 
   return {
-    compoundPath: {
-      d: subpaths.join(' '),
-      layer: 'outer_perimeter',
-      fill: fillHex,
-      fillRule: 'evenodd',
-      stroke: 'none',
-    },
+    circles,
+    compoundPath:
+      subpaths.length > 0
+        ? {
+            d: subpaths.join(' '),
+            layer: 'outer_perimeter',
+            fill: fillHex,
+            fillRule: 'evenodd',
+            stroke: 'none',
+          }
+        : null,
     bezierCount,
     arcCount,
     lineCount,
@@ -2367,6 +3689,7 @@ function vectorizeContourLogoMode(
   maxColors: number,
   decimals: number,
 ): {
+  outerCircles: CncCircle[];
   outerPaths: CncPath[];
   bezierCount: number;
   arcCount: number;
@@ -2378,6 +3701,7 @@ function vectorizeContourLogoMode(
   const minAreaUpscaled = Math.max(4, minAreaPx2 * preprocessed.upscaleFactor * preprocessed.upscaleFactor);
   const minPerimUpscaled = Math.max(8, 2.8 * Math.sqrt(minAreaUpscaled));
 
+  const outerCircles: CncCircle[] = [];
   const outerPaths: CncPath[] = [];
   let bezierCount = 0;
   let arcCount = 0;
@@ -2431,14 +3755,16 @@ function vectorizeContourLogoMode(
         lineCount += layerOut.lineCount;
         embeddedHoleCount += layerOut.embeddedHoleCount;
         filteredNoiseCount += layerOut.filteredNoiseCount;
-        if (layerOut.compoundPath) {
-          outerPaths.push(layerOut.compoundPath);
+        if (layerOut.circles.length > 0) outerCircles.push(...layerOut.circles);
+        if (layerOut.compoundPath) outerPaths.push(layerOut.compoundPath);
+        if (layerOut.compoundPath || layerOut.circles.length > 0) {
           paletteColors.push(cluster.hex);
         }
       }
 
-      if (outerPaths.length > 0) {
+      if (outerPaths.length > 0 || outerCircles.length > 0) {
         return {
+          outerCircles,
           outerPaths,
           bezierCount,
           arcCount,
@@ -2467,12 +3793,12 @@ function vectorizeContourLogoMode(
     preprocessed.upscaleFactor,
     decimals,
   );
-  if (monoOut.compoundPath) {
-    outerPaths.push(monoOut.compoundPath);
-    paletteColors.push('#000000');
-  }
+  if (monoOut.circles.length > 0) outerCircles.push(...monoOut.circles);
+  if (monoOut.compoundPath) outerPaths.push(monoOut.compoundPath);
+  if (monoOut.compoundPath || monoOut.circles.length > 0) paletteColors.push('#000000');
 
   return {
+    outerCircles,
     outerPaths,
     bezierCount: monoOut.bezierCount,
     arcCount: monoOut.arcCount,
@@ -2501,9 +3827,11 @@ export function vectorizeCncRaster(
   const snapHoleDiameters = options.snapHoleDiameters ?? true;
   const polygonalToleranceMm = Math.max(0.01, options.polygonalToleranceMm ?? 0.05);
   const symmetryMode: SymmetryMode = options.symmetryMode ?? 'none';
+  const autoGridSnap = options.autoGridSnap ?? true;
   const kerfMm = Math.max(0.05, options.kerfMm ?? 0.2);
   const minBridgeMm = Math.max(0.1, options.minBridgeMm ?? 1.0);
   const minHoleMm = Math.max(0.1, options.minHoleMm ?? 0.8);
+  const hollowStrokeDetection = options.hollowStrokeDetection ?? true;
 
   const preprocessed =
     cachedPreprocessed &&
@@ -2532,12 +3860,23 @@ export function vectorizeCncRaster(
           preprocessed.height,
           preprocessed.isColorImage,
           distinctColorCount,
+          preprocessed.inkField,
+          preprocessed.isoLevel,
         )
       : mode;
 
   const decimals = resolvedMode === 'contour_logo' ? 2 : 3;
   const scaleMm = targetWidthMm / preprocessed.width;
   const heightMm = preprocessed.height * scaleMm;
+  const lineArtInfo = classifyLineArtVsFill(
+    preprocessed.binaryMask,
+    preprocessed.edt,
+    preprocessed.width,
+    preprocessed.height,
+    scaleMm,
+    resolvedMode,
+    resolvedMode === 'contour_logo' || distinctColorCount >= 3,
+  );
 
   let outerCircles: CncCircle[] = [];
   let outerPaths: CncPath[] = [];
@@ -2551,6 +3890,8 @@ export function vectorizeCncRaster(
   let embeddedHoleCount = 0;
   let filteredNoiseCount = 0;
   let paletteColors: string[] = [];
+  let autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null = null;
+  let hollowTextDetected = false;
 
   if (resolvedMode === 'contour_logo') {
     const contourOut = vectorizeContourLogoMode(
@@ -2560,6 +3901,7 @@ export function vectorizeCncRaster(
       maxColors,
       decimals,
     );
+    outerCircles = contourOut.outerCircles;
     outerPaths = contourOut.outerPaths;
     bezierCount = contourOut.bezierCount;
     arcCount = contourOut.arcCount;
@@ -2567,6 +3909,22 @@ export function vectorizeCncRaster(
     embeddedHoleCount = contourOut.embeddedHoleCount;
     filteredNoiseCount = contourOut.filteredNoiseCount;
     paletteColors = contourOut.paletteColors;
+  } else if (resolvedMode === 'organic_curve') {
+    const orgOut = vectorizeOrganicCurveMode(
+      preprocessed,
+      scaleMm,
+      minAreaPx2,
+      decimals,
+      angleSnap,
+      snapHoleDiameters,
+    );
+    outerCircles = orgOut.outerCircles;
+    outerPaths = orgOut.outerPaths;
+    pocketCircles = orgOut.pocketCircles;
+    pocketPaths = orgOut.pocketPaths;
+    bezierCount = orgOut.bezierCount;
+    lineCount = orgOut.lineCount;
+    filteredNoiseCount = orgOut.filteredNoiseCount;
   } else if (resolvedMode === 'polygonal_fretwork') {
     const polyOut = vectorizePolygonalFretworkMode(
       preprocessed,
@@ -2576,73 +3934,36 @@ export function vectorizeCncRaster(
       polygonalToleranceMm,
       angleSnap,
       snapHoleDiameters,
+      autoGridSnap,
+      lineArtInfo.isLineArt,
+      lineArtInfo.estimatedStrokeWidthMm,
+      hollowStrokeDetection,
     );
     outerCircles = polyOut.outerCircles;
     outerPaths = polyOut.outerPaths;
     pocketCircles = polyOut.pocketCircles;
     pocketPaths = polyOut.pocketPaths;
+    centerlinePaths = polyOut.centerlinePaths;
     arcCount = polyOut.arcCount;
+    bezierCount = polyOut.bezierCount;
     lineCount = polyOut.lineCount;
+    dedupedSegments = polyOut.dedupedSegments;
     filteredNoiseCount = polyOut.filteredNoiseCount;
+    autoGridDetected = polyOut.autoGridDetected;
+    hollowTextDetected = polyOut.hollowTextDetected;
   } else {
-    // Stage 2A (CAD Centerline): EDT ridge extraction + spur pruning + primitives + hidden lines
-    const skel = extractEdtRidgeSkeleton(
-      preprocessed.binaryMask,
-      preprocessed.edt,
-      preprocessed.width,
-      preprocessed.height,
-    );
-    const rawChains = extractSkeletonChains(skel, preprocessed.width, preprocessed.height);
-    const minSpurLenPx = Math.min(12 * preprocessed.upscaleFactor, 1.5 / Math.max(1e-5, scaleMm));
-    const chains = pruneSkeletonSpurs(rawChains, minSpurLenPx);
-
-    const minAreaUpscaled = minAreaPx2 * preprocessed.upscaleFactor * preprocessed.upscaleFactor;
-    const minClosedPerimPx =
-      minAreaPx2 > 0
-        ? Math.max(8, 2.5 * Math.sqrt(minAreaUpscaled))
-        : Math.max(6, 4 * preprocessed.upscaleFactor);
-    const minOpenLenPx = Math.max(6, 3.5 * preprocessed.upscaleFactor);
-
-    const closedLoops: Array<{ points: Point[]; area: number }> = [];
-    const openChains: Point[][] = [];
-
-    for (const chain of chains) {
-      const refined = refineSkeletonChainSubpixel(
-        chain.points,
-        chain.closed,
-        preprocessed.edt,
-        preprocessed.inkField,
-        preprocessed.width,
-        preprocessed.height,
-      );
-      const len = perimeter(refined, chain.closed);
-      if (chain.closed) {
-        const area = polygonArea(refined);
-        if (refined.length < 4 || area < minAreaUpscaled || len < minClosedPerimPx) {
-          filteredNoiseCount++;
-          continue;
-        }
-        closedLoops.push({ points: refined, area });
-      } else {
-        if (len < minOpenLenPx) {
-          filteredNoiseCount++;
-          continue;
-        }
-        openChains.push(refined);
-      }
-    }
-
-    // Topological nesting depth to separate outer_perimeter (even depth) vs inner_pockets (odd depth)
-    closedLoops.sort((a, b) => b.area - a.area);
-    const loopDepths = new Int32Array(closedLoops.length);
-    for (let i = 0; i < closedLoops.length; i++) {
-      const probe = closedLoops[i].points[0];
-      let d = 0;
-      for (let j = 0; j < i; j++) {
-        if (pointInPolygon(probe, closedLoops[j].points)) d++;
-      }
-      loopDepths[i] = d;
-    }
+    // Stage 2A (CAD Centerline): Toggleable Hollow / Outlined Double-Wall Typography handling
+    const preLoopsOut = extractOrderedContainmentLoops(preprocessed, minAreaPx2, scaleMm);
+    const hollowInfo = hollowStrokeDetection
+      ? detectHollowOutlinedStrokes(preLoopsOut.loops, scaleMm)
+      : {
+          isHollowOutlined: false,
+          hollowOuterIndices: [] as number[],
+          suppressedIndices: new Set<number>(),
+          collapsedMidlines: new Map<number, Point[]>(),
+          meanWallOffsetMm: 0,
+        };
+    hollowTextDetected = hollowInfo.isHollowOutlined;
 
     const epsClosed = Math.max(1.4, 0.9 * preprocessed.upscaleFactor);
     const epsOpen = Math.max(1.2, 0.8 * preprocessed.upscaleFactor);
@@ -2653,70 +3974,372 @@ export function vectorizeCncRaster(
       isOuter?: boolean;
       layer: CncLayerName;
       dashed?: boolean;
+      isTypography?: boolean;
     }
     const pendingCadPolys: PendingCadPoly[] = [];
+    let closedLoops: Array<{ points: Point[]; area: number }> = [];
+    let openChains: Point[][] = [];
+    let collapsedDashes: Point[][] = [];
 
-    for (let idx = 0; idx < closedLoops.length; idx++) {
-      const { points } = closedLoops[idx];
-      const isOuter = loopDepths[idx] === 0;
-      const layer: CncLayerName = isOuter ? 'outer_perimeter' : 'inner_pockets';
-      const winding: 'ccw' | 'cw' = isOuter ? 'ccw' : 'cw';
+    if (hollowStrokeDetection && hollowInfo.isHollowOutlined) {
+      // Compute true medial axis down the center of hollow letter strokes (outer glyph filled minus true counter cavities)
+      const loops = preLoopsOut.loops;
+      const childrenOf: number[][] = Array.from({ length: loops.length }, () => []);
+      for (let i = 0; i < loops.length; i++) {
+        if (loops[i].parentIdx >= 0) childrenOf[loops[i].parentIdx].push(i);
+      }
 
-      const smoothPoly = approxPolyDp(
-        points,
-        true,
-        Math.max(0.75, 0.45 * preprocessed.upscaleFactor),
-      );
-      const smoothArea = polygonArea(smoothPoly);
-      const smoothPerim = perimeter(smoothPoly, true);
-      const circularity =
-        smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
-
-      if (circularity > 0.9) {
-        const fit = fitCircleTaubin(points);
-        if (fit && fit.maxError <= Math.max(2.2, fit.r * 0.05)) {
-          let rMm = fit.r * scaleMm;
-          if (snapHoleDiameters && !isOuter) {
-            rMm = snapMetricHoleDiameter(rMm, 0.15).radiusMm;
+      const rasterizePolygonMask = (
+        poly: Point[],
+        mask: Uint8Array,
+        w: number,
+        h: number,
+        fillVal: 0 | 1,
+      ) => {
+        if (poly.length < 3) return;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const p of poly) {
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const y0 = Math.max(0, Math.floor(minY));
+        const y1 = Math.min(h - 1, Math.ceil(maxY));
+        for (let y = y0; y <= y1; y++) {
+          const sy = y + 0.5;
+          const xs: number[] = [];
+          for (let k = 0; k < poly.length; k++) {
+            const a = poly[k];
+            const b = poly[(k + 1) % poly.length];
+            if ((a.y <= sy && b.y > sy) || (b.y <= sy && a.y > sy)) {
+              xs.push(a.x + ((sy - a.y) * (b.x - a.x)) / (b.y - a.y));
+            }
           }
-          const circle: CncCircle = {
-            cx: fit.cx * scaleMm,
-            cy: fit.cy * scaleMm,
-            r: rMm,
-            layer,
-          };
-          if (isOuter) outerCircles.push(circle);
-          else pocketCircles.push(circle);
-          continue;
+          if (xs.length < 2) continue;
+          xs.sort((u, v) => u - v);
+          for (let m = 0; m + 1 < xs.length; m += 2) {
+            const xStart = Math.max(0, Math.ceil(xs[m] - 0.5));
+            const xEnd = Math.min(w - 1, Math.floor(xs[m + 1] - 0.5));
+            const row = y * w;
+            for (let x = xStart; x <= xEnd; x++) mask[row + x] = fillVal;
+          }
+        }
+      };
+
+      const filledGlyphMask = new Uint8Array(preprocessed.width * preprocessed.height);
+      const hollowRootSet = new Set(hollowInfo.hollowOuterIndices);
+      for (let idx = 0; idx < loops.length; idx++) {
+        const item = loops[idx];
+        if (!item.isOuter) continue;
+        if (hollowRootSet.has(idx)) {
+          const cList = childrenOf[idx];
+          const outerPoly = hollowInfo.collapsedMidlines.get(idx) ?? item.pts;
+          const allLeafWireframe =
+            cList.length >= 2 && cList.every((c) => childrenOf[c].length === 0);
+          rasterizePolygonMask(outerPoly, filledGlyphMask, preprocessed.width, preprocessed.height, 1);
+          if (allLeafWireframe) {
+            for (const c of cList) {
+              rasterizePolygonMask(
+                loops[c].pts,
+                filledGlyphMask,
+                preprocessed.width,
+                preprocessed.height,
+                0,
+              );
+            }
+          } else {
+            // Subtract genuine enclosed counter holes (depth >= 2 inside hollow outline) so D/O/Q/A rings stay open
+            const subtractNestedCounters = (nodeIdx: number, depth: number) => {
+              for (const childIdx of childrenOf[nodeIdx]) {
+                if (depth >= 2 && childrenOf[childIdx].length === 0) {
+                  rasterizePolygonMask(
+                    loops[childIdx].pts,
+                    filledGlyphMask,
+                    preprocessed.width,
+                    preprocessed.height,
+                    0,
+                  );
+                } else {
+                  subtractNestedCounters(childIdx, depth + 1);
+                }
+              }
+            };
+            subtractNestedCounters(idx, 1);
+          }
+        } else {
+          // Solid outer glyph / shape in the same drawing
+          rasterizePolygonMask(item.pts, filledGlyphMask, preprocessed.width, preprocessed.height, 1);
+          for (const c of childrenOf[idx]) {
+            rasterizePolygonMask(loops[c].pts, filledGlyphMask, preprocessed.width, preprocessed.height, 0);
+          }
         }
       }
 
-      const built = buildPathWithArcs(
-        points,
-        true,
-        scaleMm,
-        epsClosed,
-        preprocessed.upscaleFactor,
-        decimals,
-        angleSnap,
-        winding,
-        false, // Ban Cubic Beziers in CAD Centerline mode
+      const glyphEdt = computeEuclideanDistanceTransform(
+        filledGlyphMask,
+        preprocessed.width,
+        preprocessed.height,
       );
-      if (built.polyPoints && built.polyPoints.length >= 3) {
-        pendingCadPolys.push({ kind: 'closed', pts: built.polyPoints, isOuter, layer });
-      } else {
-        arcCount += built.arcCount;
-        bezierCount += built.bezierCount;
-        lineCount += built.lineCount;
-        if (built.d) {
-          if (isOuter) outerPaths.push({ d: built.d, layer });
-          else pocketPaths.push({ d: built.d, layer });
+      const skel = extractEdtRidgeSkeleton(
+        filledGlyphMask,
+        glyphEdt,
+        preprocessed.width,
+        preprocessed.height,
+      );
+      const rawChains = extractSkeletonChains(skel, preprocessed.width, preprocessed.height);
+      const minSpurLenPx = Math.min(12 * preprocessed.upscaleFactor, 1.5 / Math.max(1e-5, scaleMm));
+      const chains = pruneSkeletonSpurs(rawChains, minSpurLenPx);
+
+      const minAreaUpscaled = minAreaPx2 * preprocessed.upscaleFactor * preprocessed.upscaleFactor;
+      const minClosedPerimPx =
+        minAreaPx2 > 0
+          ? Math.max(8, 2.5 * Math.sqrt(minAreaUpscaled))
+          : Math.max(6, 4 * preprocessed.upscaleFactor);
+      const minOpenLenPx = Math.max(6, 3.5 * preprocessed.upscaleFactor);
+
+      for (const chain of chains) {
+        const refined = refineSkeletonChainSubpixel(
+          chain.points,
+          chain.closed,
+          glyphEdt,
+          preprocessed.inkField,
+          preprocessed.width,
+          preprocessed.height,
+        );
+        const len = perimeter(refined, chain.closed);
+        if (chain.closed) {
+          const area = polygonArea(refined);
+          if (refined.length < 4 || area < minAreaUpscaled || len < minClosedPerimPx) {
+            filteredNoiseCount++;
+            continue;
+          }
+          closedLoops.push({ points: refined, area });
+        } else {
+          if (len < minOpenLenPx) {
+            filteredNoiseCount++;
+            continue;
+          }
+          openChains.push(refined);
+        }
+      }
+
+      openChains = mergeParallelStrokePaths(openChains, lineArtInfo.estimatedStrokeWidthPx, false);
+      closedLoops.sort((a, b) => b.area - a.area);
+      const loopDepths = new Int32Array(closedLoops.length);
+      for (let i = 0; i < closedLoops.length; i++) {
+        const probe = closedLoops[i].points[0];
+        let d = 0;
+        for (let j = 0; j < i; j++) {
+          if (pointInPolygon(probe, closedLoops[j].points)) d++;
+        }
+        loopDepths[i] = d;
+      }
+
+      for (let idx = 0; idx < closedLoops.length; idx++) {
+        const { points, area } = closedLoops[idx];
+        const isOuter = loopDepths[idx] === 0;
+        const layer: CncLayerName = isOuter ? 'outer_perimeter' : 'inner_pockets';
+        const winding: 'ccw' | 'cw' = isOuter ? 'ccw' : 'cw';
+        const loopEps = simplifySmallGlyphEps(points, area, scaleMm, epsClosed);
+
+        const smoothPoly = approxPolyDp(
+          points,
+          true,
+          Math.max(0.75, 0.45 * preprocessed.upscaleFactor),
+        );
+        const smoothArea = polygonArea(smoothPoly);
+        const smoothPerim = perimeter(smoothPoly, true);
+        const circularity =
+          smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
+
+        if (circularity > 0.9) {
+          const fit = fitCircleTaubin(points);
+          if (fit && fit.maxError <= Math.max(2.2, fit.r * 0.05)) {
+            let rMm = fit.r * scaleMm;
+            if (snapHoleDiameters && !isOuter) {
+              rMm = snapMetricHoleDiameter(rMm, 0.15).radiusMm;
+            }
+            const circle: CncCircle = {
+              cx: fit.cx * scaleMm,
+              cy: fit.cy * scaleMm,
+              r: rMm,
+              layer,
+              isTypography: true,
+            };
+            if (isOuter) outerCircles.push(circle);
+            else pocketCircles.push(circle);
+            continue;
+          }
+        }
+
+        const built = buildPathWithArcs(
+          points,
+          true,
+          scaleMm,
+          loopEps,
+          preprocessed.upscaleFactor,
+          decimals,
+          angleSnap,
+          winding,
+          false,
+        );
+        if (built.polyPoints && built.polyPoints.length >= 3) {
+          pendingCadPolys.push({
+            kind: 'closed',
+            pts: built.polyPoints,
+            isOuter,
+            layer,
+            isTypography: true,
+          });
+        } else {
+          arcCount += built.arcCount;
+          bezierCount += built.bezierCount;
+          lineCount += built.lineCount;
+          if (built.d) {
+            const pathObj: CncPath = { d: built.d, layer, isTypography: true };
+            if (isOuter) outerPaths.push(pathObj);
+            else pocketPaths.push(pathObj);
+          }
+        }
+      }
+    } else {
+      // Standard EDT ridge extraction + spur pruning + primitives + hidden lines
+      const skel = extractEdtRidgeSkeleton(
+        preprocessed.binaryMask,
+        preprocessed.edt,
+        preprocessed.width,
+        preprocessed.height,
+      );
+      const rawChains = extractSkeletonChains(skel, preprocessed.width, preprocessed.height);
+      const minSpurLenPx = Math.min(12 * preprocessed.upscaleFactor, 1.5 / Math.max(1e-5, scaleMm));
+      const chains = pruneSkeletonSpurs(rawChains, minSpurLenPx);
+
+      const minAreaUpscaled = minAreaPx2 * preprocessed.upscaleFactor * preprocessed.upscaleFactor;
+      const minClosedPerimPx =
+        minAreaPx2 > 0
+          ? Math.max(8, 2.5 * Math.sqrt(minAreaUpscaled))
+          : Math.max(6, 4 * preprocessed.upscaleFactor);
+      const minOpenLenPx = Math.max(6, 3.5 * preprocessed.upscaleFactor);
+
+      for (const chain of chains) {
+        const refined = refineSkeletonChainSubpixel(
+          chain.points,
+          chain.closed,
+          preprocessed.edt,
+          preprocessed.inkField,
+          preprocessed.width,
+          preprocessed.height,
+        );
+        const len = perimeter(refined, chain.closed);
+        if (chain.closed) {
+          const area = polygonArea(refined);
+          if (refined.length < 4 || area < minAreaUpscaled || len < minClosedPerimPx) {
+            filteredNoiseCount++;
+            continue;
+          }
+          closedLoops.push({ points: refined, area });
+        } else {
+          if (len < minOpenLenPx) {
+            filteredNoiseCount++;
+            continue;
+          }
+          openChains.push(refined);
+        }
+      }
+
+      const dashOut = collapseThinDashLoops(closedLoops, scaleMm);
+      closedLoops = hollowStrokeDetection
+        ? collapseHollowSkeletonLoops(dashOut.remainingLoops, scaleMm)
+        : dashOut.remainingLoops;
+      collapsedDashes = dashOut.collapsedDashes;
+      openChains = mergeParallelStrokePaths(openChains, lineArtInfo.estimatedStrokeWidthPx, false);
+
+      // Topological nesting depth to separate outer_perimeter (even depth) vs inner_pockets (odd depth)
+      closedLoops.sort((a, b) => b.area - a.area);
+      const loopDepths = new Int32Array(closedLoops.length);
+      for (let i = 0; i < closedLoops.length; i++) {
+        const probe = closedLoops[i].points[0];
+        let d = 0;
+        for (let j = 0; j < i; j++) {
+          if (pointInPolygon(probe, closedLoops[j].points)) d++;
+        }
+        loopDepths[i] = d;
+      }
+
+      const maxCadOuterMm2 =
+        closedLoops.reduce((mx, l, idx) => (loopDepths[idx] === 0 && l.area > mx ? l.area : mx), 0) *
+        scaleMm *
+        scaleMm;
+      const hasLargerCadOuter = maxCadOuterMm2 >= 25.0;
+
+      for (let idx = 0; idx < closedLoops.length; idx++) {
+        const { points, area } = closedLoops[idx];
+        const isOuter = loopDepths[idx] === 0;
+        if (isMicroFeatureLoop(points, area, scaleMm, isOuter, hasLargerCadOuter)) {
+          filteredNoiseCount++;
+          continue;
+        }
+        const layer: CncLayerName = isOuter ? 'outer_perimeter' : 'inner_pockets';
+        const winding: 'ccw' | 'cw' = isOuter ? 'ccw' : 'cw';
+        const loopEps = simplifySmallGlyphEps(points, area, scaleMm, epsClosed);
+
+        const smoothPoly = approxPolyDp(
+          points,
+          true,
+          Math.max(0.75, 0.45 * preprocessed.upscaleFactor),
+        );
+        const smoothArea = polygonArea(smoothPoly);
+        const smoothPerim = perimeter(smoothPoly, true);
+        const circularity =
+          smoothPerim > 0 ? (4 * Math.PI * smoothArea) / (smoothPerim * smoothPerim) : 0;
+
+        if (circularity > 0.9) {
+          const fit = fitCircleTaubin(points);
+          if (fit && fit.maxError <= Math.max(2.2, fit.r * 0.05)) {
+            let rMm = fit.r * scaleMm;
+            if (snapHoleDiameters && !isOuter) {
+              rMm = snapMetricHoleDiameter(rMm, 0.15).radiusMm;
+            }
+            const circle: CncCircle = {
+              cx: fit.cx * scaleMm,
+              cy: fit.cy * scaleMm,
+              r: rMm,
+              layer,
+            };
+            if (isOuter) outerCircles.push(circle);
+            else pocketCircles.push(circle);
+            continue;
+          }
+        }
+
+        const built = buildPathWithArcs(
+          points,
+          true,
+          scaleMm,
+          loopEps,
+          preprocessed.upscaleFactor,
+          decimals,
+          angleSnap,
+          winding,
+          false, // Ban Cubic Beziers in CAD Centerline mode
+        );
+        if (built.polyPoints && built.polyPoints.length >= 3) {
+          pendingCadPolys.push({ kind: 'closed', pts: built.polyPoints, isOuter, layer });
+        } else {
+          arcCount += built.arcCount;
+          bezierCount += built.bezierCount;
+          lineCount += built.lineCount;
+          if (built.d) {
+            if (isOuter) outerPaths.push({ d: built.d, layer });
+            else pocketPaths.push({ d: built.d, layer });
+          }
         }
       }
     }
 
     const classifiedOpen = classifyDashedHiddenChains(openChains, scaleMm);
     const rawCenterlines: CncPath[] = [];
+    const hollowTypographyFlag = hollowStrokeDetection && hollowInfo.isHollowOutlined;
     for (const ch of classifiedOpen) {
       const built = buildPathWithArcs(
         ch.pointsPx,
@@ -2735,6 +4358,7 @@ export function vectorizeCncRaster(
           pts: built.polyPoints,
           layer: 'centerlines_score',
           dashed: ch.dashed,
+          ...(hollowTypographyFlag ? { isTypography: true } : {}),
         });
       } else {
         arcCount += built.arcCount;
@@ -2745,12 +4369,21 @@ export function vectorizeCncRaster(
             d: built.d,
             layer: 'centerlines_score',
             dashed: ch.dashed,
+            ...(hollowTypographyFlag ? { isTypography: true } : {}),
           });
         }
       }
     }
 
     if (pendingCadPolys.length > 0) {
+      const maxMicroCadPx = Math.max(
+        0.35 / Math.max(1e-5, scaleMm),
+        Math.min(0.85 / Math.max(1e-5, scaleMm), 5.2 * preprocessed.upscaleFactor),
+      );
+      const minNeighborCadPx = Math.max(
+        6.0 * preprocessed.upscaleFactor,
+        1.5 / Math.max(1e-5, scaleMm),
+      );
       const aligned = alignGlobalCollinearPolygons(
         pendingCadPolys.map((p) => ({ pts: p.pts, closed: p.kind === 'closed' })),
         scaleMm,
@@ -2759,16 +4392,53 @@ export function vectorizeCncRaster(
       );
       for (let i = 0; i < pendingCadPolys.length; i++) {
         const meta = pendingCadPolys[i];
-        const resPoly = polygonToPathD(aligned[i], scaleMm, meta.kind === 'closed', decimals);
+        const deBeveled = angleSnap
+          ? collapseOrthoCornerAntialiasing(
+              aligned[i],
+              meta.kind === 'closed',
+              scaleMm,
+              preprocessed.upscaleFactor,
+            )
+          : aligned[i];
+        const weldedPts = snapSharpApexIntersections(
+          weldCornerVertices(
+            deBeveled,
+            meta.kind === 'closed',
+            maxMicroCadPx,
+            minNeighborCadPx,
+          ),
+          meta.kind === 'closed',
+          scaleMm,
+          preprocessed.upscaleFactor,
+        );
+        const resPoly = polygonToPathD(weldedPts, scaleMm, meta.kind === 'closed', decimals);
         lineCount += resPoly.lineCount;
         if (resPoly.d) {
           if (meta.kind === 'closed') {
-            if (meta.isOuter) outerPaths.push({ d: resPoly.d, layer: meta.layer });
-            else pocketPaths.push({ d: resPoly.d, layer: meta.layer });
+            const pathObj: CncPath = {
+              d: resPoly.d,
+              layer: meta.layer,
+              ...(meta.isTypography ? { isTypography: true } : {}),
+            };
+            if (meta.isOuter) outerPaths.push(pathObj);
+            else pocketPaths.push(pathObj);
           } else {
-            rawCenterlines.push({ d: resPoly.d, layer: meta.layer, dashed: meta.dashed });
+            rawCenterlines.push({
+              d: resPoly.d,
+              layer: meta.layer,
+              dashed: meta.dashed,
+              ...(meta.isTypography ? { isTypography: true } : {}),
+            });
           }
         }
+      }
+    }
+
+    for (const dashPts of collapsedDashes) {
+      const resDash = polygonToPathD(dashPts, scaleMm, false, decimals);
+      if (resDash.d) {
+        lineCount += resDash.lineCount;
+        rawCenterlines.push({ d: resDash.d, layer: 'centerlines_score', dashed: true });
       }
     }
 
@@ -2799,11 +4469,35 @@ export function vectorizeCncRaster(
     pocketCircles = sym.pocketCircles;
     pocketPaths = sym.pocketPaths;
     centerlinePaths = sym.centerlinePaths;
-    // Recount line segments accurately after symmetry mirroring
-    lineCount = [...outerPaths, ...pocketPaths, ...centerlinePaths].reduce(
-      (sum, p) => sum + countPathLineCommands(p.d),
-      0,
-    );
+  }
+
+  // Optional Master Motif / Tile Repeat (arrays cleanest repeating unit across cols × rows with 0.05mm seam welding)
+  let tileRepeatApplied = false;
+  if (options.tileRepeat?.enabled && resolvedMode !== 'contour_logo') {
+    const tiled = applyTileRepeat({
+      config: options.tileRepeat,
+      widthMm: Number(formatCoord(targetWidthMm, decimals)),
+      heightMm: Number(formatCoord(heightMm, decimals)),
+      decimals,
+      outerCircles,
+      outerPaths,
+      pocketCircles,
+      pocketPaths,
+      centerlinePaths,
+    });
+    outerCircles = tiled.outerCircles;
+    outerPaths = tiled.outerPaths;
+    pocketCircles = tiled.pocketCircles;
+    pocketPaths = tiled.pocketPaths;
+    centerlinePaths = tiled.centerlinePaths;
+    tileRepeatApplied = tiled.applied;
+  }
+
+  if ((symmetryMode !== 'none' || tileRepeatApplied) && resolvedMode !== 'contour_logo') {
+    const allPaths = [...outerPaths, ...pocketPaths, ...centerlinePaths];
+    lineCount = allPaths.reduce((sum, p) => sum + countPathLineCommands(p.d), 0);
+    arcCount = allPaths.reduce((sum, p) => sum + (p.d.match(/A/g)?.length ?? 0), 0);
+    bezierCount = allPaths.reduce((sum, p) => sum + (p.d.match(/C/g)?.length ?? 0), 0);
   }
 
   const validation = validateCamManufacturability({
@@ -2828,7 +4522,45 @@ export function vectorizeCncRaster(
     pocketPaths,
     centerlinePaths,
     decimals,
+    solidContour: lineArtInfo.isLineArt && resolvedMode !== 'cad_centerline' && resolvedMode !== 'contour_logo',
   });
+
+  let centerlineSvg: string | null = null;
+  let contourSvg: string | null = null;
+  let dualView: DualViewPayload | null = null;
+
+  if (!options._skipDualView && lineArtInfo.isLineArt && resolvedMode !== 'contour_logo') {
+    if (resolvedMode === 'cad_centerline') {
+      centerlineSvg = svg;
+      const altMode: ResolvedMode = hasOrganicCurvatureDominance(
+        preprocessed.binaryMask,
+        preprocessed.width,
+        preprocessed.height,
+        preprocessed.inkField,
+        preprocessed.isoLevel,
+      )
+        ? 'organic_curve'
+        : 'polygonal_fretwork';
+      const contourRes = vectorizeCncRaster(source, targetWidthMm, altMode, preprocessed, {
+        ...options,
+        _skipDualView: true,
+      });
+      contourSvg = contourRes.svg;
+    } else {
+      contourSvg = svg;
+      const clRes = vectorizeCncRaster(source, targetWidthMm, 'cad_centerline', preprocessed, {
+        ...options,
+        _skipDualView: true,
+      });
+      centerlineSvg = clRes.svg;
+    }
+    dualView = {
+      available: true,
+      defaultView: resolvedMode === 'cad_centerline' ? 'centerline' : 'contour',
+      centerlineSvg,
+      contourSvg,
+    };
+  }
 
   const elapsedMs = performance.now() - t0;
 
@@ -2861,9 +4593,18 @@ export function vectorizeCncRaster(
     smoothingRadiusPx: preprocessed.smoothingRadiusPx,
     minAreaPx2,
     symmetryMode,
+    tileRepeatApplied,
+    autoGridDetected,
     validation,
     svgBytes: new TextEncoder().encode(svg).length,
     elapsedMs,
     preprocessed,
+    isLineArt: lineArtInfo.isLineArt,
+    hollowTextDetected,
+    perimeterAreaRatio: lineArtInfo.perimeterAreaRatio,
+    estimatedStrokeWidthMm: lineArtInfo.estimatedStrokeWidthMm,
+    centerlineSvg,
+    contourSvg,
+    dualView,
   };
 }

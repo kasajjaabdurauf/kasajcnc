@@ -18,21 +18,21 @@ const PYTHON_FILES: PythonFileSpec[] = [
     id: 'preprocessor',
     filename: 'preprocessor.py',
     summary:
-      '2× cv2.INTER_LANCZOS4 upscaling (<2400px), automatic noise-aware bilateral smoothing, unsharp masking, and Otsu/Sauvola thresholding.',
+      '2× cv2.INTER_LANCZOS4 upscaling (<2400px), morphological-closing shading normalization for 3D gradients, noise-aware bilateral smoothing, border-safe polarity guard, and Otsu/Sauvola thresholding.',
     content: preprocessorSource,
   },
   {
     id: 'vectorizer',
     filename: 'vectorizer.py',
     summary:
-      'CAD/CAM reconstruction engine: Polygonal Fretwork (zero Beziers, CCW outer_perimeter / CW inner_pockets), EDT centerline thinning + spur pruning + dashed hidden lines, Taubin circle/metric Ø snap, Shapely CAM bridge/kerf validator, and ezdxf R2010 DXF export.',
+      'CAD/CAM dual-engine reconstruction: Organic Curve (>45° corner locking + G1 Schneider Cubic Béziers), Polygonal Fretwork (zero Beziers + largest-perimeter containment), EDT centerline thinning + Taubin/metric Ø snap, Tile/Motif Repeat array + seam weld, Shapely CAM validator, and R2010 DXF export.',
     content: vectorizerSource,
   },
   {
     id: 'app',
     filename: 'app.py',
     summary:
-      'FastAPI POST /vectorize (auto | cad_centerline | polygonal_fretwork | contour_logo, kerf/bridge/hole validation, symmetry) and POST /export-dxf (ASCII R2010 DXF in mm).',
+      'FastAPI POST /vectorize (auto | cad_centerline | polygonal_fretwork | organic_curve | contour_logo, tile repeat, kerf/bridge/hole validation, symmetry) and POST /export-dxf (ASCII R2010 DXF in mm).',
     content: appSource,
   },
   {

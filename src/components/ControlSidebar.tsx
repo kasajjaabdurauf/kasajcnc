@@ -7,6 +7,8 @@ import {
   CncVectorResult,
   EngineMode,
   SymmetryMode,
+  TileRepeatConfig,
+  TileSourceUnit,
 } from '../engine/types';
 
 interface ControlSidebarProps {
@@ -18,7 +20,10 @@ interface ControlSidebarProps {
   mode: EngineMode;
   angleSnap: boolean;
   snapHoleDiameters: boolean;
+  autoGridSnap: boolean;
+  hollowStrokeDetection: boolean;
   symmetryMode: SymmetryMode;
+  tileRepeat: TileRepeatConfig;
   cncPreset: CncPresetId;
   kerfMm: number;
   minBridgeMm: number;
@@ -34,7 +39,10 @@ interface ControlSidebarProps {
   onChangeMode: (mode: EngineMode) => void;
   onChangeAngleSnap: (enabled: boolean) => void;
   onChangeSnapHoleDiameters: (enabled: boolean) => void;
+  onChangeAutoGridSnap: (enabled: boolean) => void;
+  onChangeHollowStrokeDetection: (enabled: boolean) => void;
   onChangeSymmetryMode: (sym: SymmetryMode) => void;
+  onChangeTileRepeat: (config: TileRepeatConfig) => void;
   onChangeCncPreset: (preset: CncPresetId) => void;
   onChangeKerfMm: (kerf: number) => void;
   onChangeMinBridgeMm: (bridge: number) => void;
@@ -47,6 +55,7 @@ const MODE_OPTIONS: Array<{ id: EngineMode; label: string }> = [
   { id: 'auto', label: 'Auto' },
   { id: 'cad_centerline', label: 'Centerline' },
   { id: 'polygonal_fretwork', label: 'Polygonal' },
+  { id: 'organic_curve', label: 'Organic Curve' },
   { id: 'contour_logo', label: 'Graphic Fill' },
 ];
 
@@ -66,7 +75,10 @@ export function ControlSidebar({
   mode,
   angleSnap,
   snapHoleDiameters,
+  autoGridSnap,
+  hollowStrokeDetection,
   symmetryMode,
+  tileRepeat,
   cncPreset,
   kerfMm,
   minBridgeMm,
@@ -82,7 +94,10 @@ export function ControlSidebar({
   onChangeMode,
   onChangeAngleSnap,
   onChangeSnapHoleDiameters,
+  onChangeAutoGridSnap,
+  onChangeHollowStrokeDetection,
   onChangeSymmetryMode,
+  onChangeTileRepeat,
   onChangeCncPreset,
   onChangeKerfMm,
   onChangeMinBridgeMm,
@@ -122,11 +137,14 @@ export function ControlSidebar({
 
   const isGraphicMode = result?.resolvedMode === 'contour_logo';
   const isFretworkMode = result?.resolvedMode === 'polygonal_fretwork';
+  const isOrganicMode = result?.resolvedMode === 'organic_curve';
   const resolvedLabel = isGraphicMode
     ? 'Graphic Fill'
     : isFretworkMode
       ? 'Polygonal Fretwork'
-      : 'CAD Centerline';
+      : isOrganicMode
+        ? 'Organic Curve'
+        : 'CAD Centerline';
 
   const warnings = result?.validation.warnings ?? [];
   const selectValue = uploadedFilename ? '' : activeSampleId ?? '';
@@ -273,7 +291,7 @@ export function ControlSidebar({
                 aria-pressed={active}
                 data-testid={`mode-${opt.id}`}
                 onClick={() => onChangeMode(opt.id)}
-                className={`px-2 py-1 rounded border text-[11px] font-medium transition-colors text-center truncate ${
+                className={`${opt.id === 'auto' ? 'col-span-2 ' : ''}px-2 py-1 rounded border text-[11px] font-medium transition-colors text-center truncate ${
                   active
                     ? 'bg-slate-900 border-slate-900 text-white'
                     : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -330,6 +348,46 @@ export function ControlSidebar({
             />
             <span>Metric Ø snap</span>
           </label>
+          <label className="inline-flex items-center justify-between gap-2 text-slate-700 cursor-pointer">
+            <span className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={autoGridSnap}
+                onChange={(e) => onChangeAutoGridSnap(e.target.checked)}
+                data-testid="toggle-auto-grid-snap"
+                className="accent-blue-600 rounded"
+              />
+              <span>Auto-Grid Snap</span>
+            </span>
+            {result?.autoGridDetected && (
+              <span
+                data-testid="auto-grid-badge"
+                className="text-[10px] font-mono text-blue-700 bg-blue-50 border border-blue-200 rounded px-1 py-0"
+              >
+                {result.autoGridDetected.cols}×{result.autoGridDetected.rows}
+              </span>
+            )}
+          </label>
+          <label className="inline-flex items-center justify-between gap-2 text-slate-700 cursor-pointer">
+            <span className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={hollowStrokeDetection}
+                onChange={(e) => onChangeHollowStrokeDetection(e.target.checked)}
+                data-testid="toggle-hollow-stroke-detection"
+                className="accent-blue-600 rounded"
+              />
+              <span>Hollow / Outlined Text</span>
+            </span>
+            {result?.hollowTextDetected && hollowStrokeDetection && (
+              <span
+                data-testid="hollow-text-badge"
+                className="text-[10px] font-mono text-blue-700 bg-blue-50 border border-blue-200 rounded px-1 py-0"
+              >
+                Hollow Text
+              </span>
+            )}
+          </label>
         </div>
 
         <div className="grid grid-cols-4 gap-1" role="group" aria-label="Symmetry Mode">
@@ -352,6 +410,94 @@ export function ControlSidebar({
               </button>
             );
           })}
+        </div>
+
+        {/* Master Motif / Tile Repeat */}
+        <div className="pt-1 border-t border-slate-100 flex flex-col gap-1.5">
+          <label className="inline-flex items-center justify-between gap-2 text-[11px] text-slate-800 font-medium cursor-pointer">
+            <span className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={tileRepeat.enabled}
+                onChange={(e) => onChangeTileRepeat({ ...tileRepeat, enabled: e.target.checked })}
+                data-testid="toggle-tile-repeat"
+                className="accent-blue-600 rounded"
+              />
+              <span>Tile / Motif Repeat</span>
+            </span>
+            {result?.tileRepeatApplied && (
+              <span className="text-[10px] font-mono text-blue-700">
+                {tileRepeat.cols}×{tileRepeat.rows}
+              </span>
+            )}
+          </label>
+          {tileRepeat.enabled && (
+            <div className="bg-slate-50 border border-slate-200 rounded p-2 flex flex-col gap-1.5 text-[10px]">
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="flex items-center justify-between gap-1 text-slate-600">
+                  <span>Cols</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    step={1}
+                    value={tileRepeat.cols}
+                    data-testid="tile-cols-input"
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(12, Math.round(Number(e.target.value) || 1)));
+                      onChangeTileRepeat({ ...tileRepeat, cols: v });
+                    }}
+                    className="w-12 px-1 py-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 text-right"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-1 text-slate-600">
+                  <span>Rows</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    step={1}
+                    value={tileRepeat.rows}
+                    data-testid="tile-rows-input"
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(12, Math.round(Number(e.target.value) || 1)));
+                      onChangeTileRepeat({ ...tileRepeat, rows: v });
+                    }}
+                    className="w-12 px-1 py-0.5 font-mono tabular-nums bg-white border border-slate-200 rounded text-slate-900 text-right"
+                  />
+                </label>
+              </div>
+              <select
+                value={tileRepeat.sourceUnit}
+                data-testid="tile-unit-select"
+                onChange={(e) =>
+                  onChangeTileRepeat({
+                    ...tileRepeat,
+                    sourceUnit: e.target.value as TileSourceUnit,
+                  })
+                }
+                className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-200 rounded text-slate-900"
+              >
+                <option value="auto_cleanest">Unit: Cleanest Auto</option>
+                <option value="top_left">Unit: Top-Left</option>
+                <option value="top_right">Unit: Top-Right</option>
+                <option value="bottom_left">Unit: Bottom-Left</option>
+                <option value="bottom_right">Unit: Bottom-Right</option>
+              </select>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tileRepeat.mirrorAlternate}
+                  onChange={(e) =>
+                    onChangeTileRepeat({ ...tileRepeat, mirrorAlternate: e.target.checked })
+                  }
+                  data-testid="tile-mirror-alt"
+                  className="accent-blue-600 rounded"
+                />
+                <span>Mirror alternating units</span>
+              </label>
+            </div>
+          )}
         </div>
       </section>
 

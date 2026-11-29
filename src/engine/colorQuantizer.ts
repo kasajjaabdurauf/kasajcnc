@@ -298,9 +298,60 @@ export function countDistinctForegroundColors(
 }
 
 /**
- * Builds a continuous signed color-distance scalar field for `targetCluster`.
- * Positive inside targetCluster, negative outside, crossing 0 linearly at
- * exact anti-aliased color boundaries for sub-pixel Marching Squares.
+ * Applies a 3x3 (1px radius) morphological closing to a binary color mask
+ * so overlapping shapes and anti-aliased seams do not pinch or erode.
+ */
+export function morphCloseColorMask1px(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+): Uint8Array {
+  const n = width * height;
+  const dilated = new Uint8Array(n);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let hit = 0;
+      for (let dy = -1; dy <= 1 && !hit; dy++) {
+        const ny = y + dy < 0 ? 0 : y + dy >= height ? height - 1 : y + dy;
+        const nRow = ny * width;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx < 0 ? 0 : x + dx >= width ? width - 1 : x + dx;
+          if (mask[nRow + nx] > 0) {
+            hit = 1;
+            break;
+          }
+        }
+      }
+      dilated[row + x] = hit;
+    }
+  }
+
+  const closed = new Uint8Array(n);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let keep = 1;
+      for (let dy = -1; dy <= 1 && keep; dy++) {
+        const ny = y + dy < 0 ? 0 : y + dy >= height ? height - 1 : y + dy;
+        const nRow = ny * width;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx < 0 ? 0 : x + dx >= width ? width - 1 : x + dx;
+          if (dilated[nRow + nx] === 0) {
+            keep = 0;
+            break;
+          }
+        }
+      }
+      closed[row + x] = keep;
+    }
+  }
+  return closed;
+}
+
+/**
+ * Builds a continuous signed color-distance scalar field for `targetCluster`
+ * with 1px morphological closing to prevent anti-aliased edge bleed/pinching.
  */
 export function buildColorDistanceField(
   smoothedRgb: Uint8Array,
@@ -312,6 +363,7 @@ export function buildColorDistanceField(
 ): Float32Array {
   const n = width * height;
   const field = new Float32Array(n);
+  const rawMask = new Uint8Array(n);
   const target = clusters[targetIdx];
 
   for (let i = 0, p = 0; i < n; i++, p += 3) {
@@ -329,7 +381,16 @@ export function buildColorDistanceField(
       if (d < dOther) dOther = d;
     }
 
-    field[i] = dOther - dTarget;
+    const diff = dOther - dTarget;
+    field[i] = diff;
+    if (diff >= 0) rawMask[i] = 1;
+  }
+
+  const closedMask = morphCloseColorMask1px(rawMask, width, height);
+  for (let i = 0; i < n; i++) {
+    if (closedMask[i] > 0 && field[i] < 0) {
+      field[i] = Math.max(12.0, -field[i]);
+    }
   }
 
   // Smooth the signed scalar distance field slightly (~0.35 source px) to remove

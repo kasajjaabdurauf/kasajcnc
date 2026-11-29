@@ -394,10 +394,179 @@ function hasUnevenIllumination(gray: Float32Array, width: number, height: number
   return maxBg - minBg > 32;
 }
 
+/**
+ * Detects soft 3D renders, directional lighting gradients, and blurred drop shadows
+ * (broad areas of smooth luminance ramps rather than hard flat-color edges).
+ */
+function hasSmoothShadingGradient(gray: Float32Array, width: number, height: number): boolean {
+  if (width < 40 || height < 40) return false;
+  let smoothRampCount = 0;
+  let sampledCount = 0;
+  const step = Math.max(1, Math.floor(Math.min(width, height) / 220));
+  for (let y = 1; y < height - 1; y += step) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x += step) {
+      const c = gray[row + x];
+      const dx = Math.abs(gray[row + x + 1] - c);
+      const dy = Math.abs(gray[row + width + x] - c);
+      const g = Math.max(dx, dy);
+      sampledCount++;
+      if (g >= 0.4 && g <= 18.0 && c > 25 && c < 252) {
+        smoothRampCount++;
+      }
+    }
+  }
+  return sampledCount > 0 && smoothRampCount / sampledCount > 0.04;
+}
+
+/**
+ * O(W * H) separable monotonic-deque 1D sliding window extremum.
+ */
+function slidingExtremum1D(
+  src: Float32Array,
+  dst: Float32Array,
+  len: number,
+  stride: number,
+  offset: number,
+  radius: number,
+  isMax: boolean,
+  deque: Int32Array,
+): void {
+  let head = 0;
+  let tail = 0;
+  const win = radius * 2 + 1;
+
+  for (let i = 0; i < len + radius; i++) {
+    if (i < len) {
+      const val = src[offset + i * stride];
+      if (isMax) {
+        while (tail > head && src[offset + deque[tail - 1] * stride] <= val) tail--;
+      } else {
+        while (tail > head && src[offset + deque[tail - 1] * stride] >= val) tail--;
+      }
+      deque[tail++] = i;
+    }
+    const outIdx = i - radius;
+    if (outIdx >= 0) {
+      if (deque[head] <= outIdx - radius - 1 && tail > head) {
+        head++;
+      }
+      while (head < tail && deque[head] < outIdx - radius) {
+        head++;
+      }
+      dst[offset + outIdx * stride] = src[offset + deque[head] * stride];
+    }
+    if (i - (deque[head] ?? i) >= win && tail > head) {
+      head++;
+    }
+  }
+}
+
+/**
+ * Separable grayscale morphological closing (dilation followed by erosion)
+ * used to estimate the smooth illumination/background field beneath foreground reliefs.
+ */
+function morphCloseGray(
+  gray: Float32Array,
+  width: number,
+  height: number,
+  radius: number,
+): Float32Array {
+  const n = width * height;
+  const tmp = new Float32Array(n);
+  const dilated = new Float32Array(n);
+  const eroded = new Float32Array(n);
+  const deque = new Int32Array(Math.max(width, height) + radius * 2 + 4);
+
+  // Dilation (max): horizontal then vertical
+  for (let y = 0; y < height; y++) {
+    slidingExtremum1D(gray, tmp, width, 1, y * width, radius, true, deque);
+  }
+  for (let x = 0; x < width; x++) {
+    slidingExtremum1D(tmp, dilated, height, width, x, radius, true, deque);
+  }
+
+  // Erosion (min): horizontal then vertical
+  for (let y = 0; y < height; y++) {
+    slidingExtremum1D(dilated, tmp, width, 1, y * width, radius, false, deque);
+  }
+  for (let x = 0; x < width; x++) {
+    slidingExtremum1D(tmp, eroded, height, width, x, radius, false, deque);
+  }
+
+  return eroded;
+}
+
+function normalizeShadingByMorphClose(
+  gray: Float32Array,
+  width: number,
+  height: number,
+): Float32Array {
+  const minDim = Math.min(width, height);
+  const ds = Math.max(1, Math.floor(minDim / 180));
+  const dw = Math.max(16, Math.ceil(width / ds));
+  const dh = Math.max(16, Math.ceil(height / ds));
+
+  let smallBg: Float32Array;
+  if (ds === 1) {
+    const r = Math.max(18, Math.round(minDim * 0.44));
+    smallBg = morphCloseGray(gray, width, height, r);
+  } else {
+    const small = new Float32Array(dw * dh);
+    for (let y = 0; y < dh; y++) {
+      const sy0 = y * ds;
+      const sy1 = Math.min(height, sy0 + ds);
+      for (let x = 0; x < dw; x++) {
+        const sx0 = x * ds;
+        const sx1 = Math.min(width, sx0 + ds);
+        let sum = 0;
+        let cnt = 0;
+        for (let sy = sy0; sy < sy1; sy++) {
+          const row = sy * width;
+          for (let sx = sx0; sx < sx1; sx++) {
+            sum += gray[row + sx];
+            cnt++;
+          }
+        }
+        small[y * dw + x] = cnt > 0 ? sum / cnt : 255;
+      }
+    }
+    const r = Math.max(16, Math.round(Math.min(dw, dh) * 0.44));
+    smallBg = morphCloseGray(small, dw, dh, r);
+  }
+
+  const out = new Float32Array(gray.length);
+  for (let y = 0; y < height; y++) {
+    const sy = ds === 1 ? y : Math.max(0, Math.min(dh - 1, (y + 0.5) / ds - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(dh - 1, y0 + 1);
+    const fy = sy - y0;
+    const row = y * width;
+    const r0 = y0 * dw;
+    const r1 = y1 * dw;
+    for (let x = 0; x < width; x++) {
+      const sx = ds === 1 ? x : Math.max(0, Math.min(dw - 1, (x + 0.5) / ds - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(dw - 1, x0 + 1);
+      const fx = sx - x0;
+      const bg =
+        smallBg[r0 + x0] * (1 - fx) * (1 - fy) +
+        smallBg[r0 + x1] * fx * (1 - fy) +
+        smallBg[r1 + x0] * (1 - fx) * fy +
+        smallBg[r1 + x1] * fx * fy;
+      const denom = Math.max(24, bg);
+      const v = (gray[row + x] / denom) * 255;
+      out[row + x] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  return out;
+}
+
 function computeSauvolaMask(
   gray: Float32Array,
   width: number,
   height: number,
+  otsuThreshold: number,
   windowRadius = 15,
   k = 0.2,
 ): Uint8Array {
@@ -437,8 +606,9 @@ function computeSauvolaMask(
       const mean = sum / area;
       const variance = Math.max(0, sq / area - mean * mean);
       const std = Math.sqrt(variance);
-      const thresh = mean * (1 + k * (std / 128 - 1));
-      if (gray[row + x] <= thresh) {
+      const val = gray[row + x];
+      const thresh = std < 18 ? otsuThreshold : mean * (1 + k * (std / 128 - 1));
+      if (val <= thresh) {
         mask[row + x] = 1;
       }
     }
@@ -823,7 +993,7 @@ export function preprocessForCnc(
     upscaledGray = smoothedOrigGray;
   }
 
-  // Unsharp mask sharpens anti-aliased boundaries before Otsu/Sauvola thresholding
+  // Unsharp mask sharpens anti-aliased boundaries before thresholding
   const sharpenedGray = applyUnsharpMaskFloat(upscaledGray, width, height, 0.42);
   const polishedGray =
     resolvedSmooth > 0.05
@@ -835,38 +1005,69 @@ export function preprocessForCnc(
       ? resampleRgbBilinear(smoothedOrigRgb, origW, origH, width, height)
       : null;
 
-  const otsuThreshold = computeOtsuThreshold(polishedGray);
-  const unevenBg = hasUnevenIllumination(polishedGray, width, height);
-  const rawMask = unevenBg
-    ? computeSauvolaMask(polishedGray, width, height, Math.max(11, Math.round(15 * upscaleFactor)), 0.2)
+  // Detect 3D lighting / drop shadows / uneven shading and divide by morphological closing background
+  const needsShadingNorm =
+    hasUnevenIllumination(polishedGray, width, height) ||
+    hasSmoothShadingGradient(polishedGray, width, height);
+
+  const workGray = needsShadingNorm
+    ? normalizeShadingByMorphClose(polishedGray, width, height)
+    : polishedGray;
+
+  const otsuThreshold = computeOtsuThreshold(workGray);
+  const rawMask = needsShadingNorm
+    ? computeSauvolaMask(
+        workGray,
+        width,
+        height,
+        otsuThreshold,
+        Math.max(15, Math.round(17 * upscaleFactor)),
+        0.2,
+      )
     : new Uint8Array(width * height);
 
   let fgCount = 0;
-  if (unevenBg) {
+  if (needsShadingNorm) {
     for (let i = 0; i < rawMask.length; i++) {
       if (rawMask[i] > 0) fgCount++;
     }
   } else {
-    for (let i = 0; i < polishedGray.length; i++) {
-      if (polishedGray[i] <= otsuThreshold) {
+    for (let i = 0; i < workGray.length; i++) {
+      if (workGray[i] <= otsuThreshold) {
         rawMask[i] = 1;
         fgCount++;
       }
     }
   }
 
-  const inverted = fgCount / rawMask.length > 0.55;
-  const inkField = new Float32Array(polishedGray.length);
+  // Border-aware polarity check: dark solid fretwork panels inside a bright outer margin (>65% bright border)
+  // must never flip foreground and background even if dark panel coverage exceeds 55%.
+  let borderBright = 0;
+  let borderTotal = 0;
+  const padB = Math.max(1, Math.min(3, Math.round(upscaleFactor)));
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      if (y < padB || y >= height - padB || x < padB || x >= width - padB) {
+        borderTotal++;
+        if (workGray[row + x] >= 180) borderBright++;
+      }
+    }
+  }
+  const borderBrightRatio = borderTotal > 0 ? borderBright / borderTotal : 1;
+
+  const inverted = fgCount / rawMask.length > 0.55 && borderBrightRatio < 0.65;
+  const inkField = new Float32Array(workGray.length);
   let isoLevel: number;
   if (inverted) {
     for (let i = 0; i < rawMask.length; i++) {
       rawMask[i] = rawMask[i] === 1 ? 0 : 1;
-      inkField[i] = polishedGray[i];
+      inkField[i] = workGray[i];
     }
     isoLevel = otsuThreshold;
   } else {
-    for (let i = 0; i < polishedGray.length; i++) {
-      inkField[i] = 255 - polishedGray[i];
+    for (let i = 0; i < workGray.length; i++) {
+      inkField[i] = 255 - workGray[i];
     }
     isoLevel = 255 - otsuThreshold;
   }
@@ -880,6 +1081,7 @@ export function preprocessForCnc(
     inkField,
     smoothedRgb,
     isColorImage,
+    shadingNormalized: needsShadingNorm,
     isoLevel,
     width,
     height,

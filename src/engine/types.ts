@@ -22,15 +22,32 @@ export type EngineMode =
   | 'auto'
   | 'cad_centerline'
   | 'polygonal_fretwork'
+  | 'organic_curve'
   | 'contour_logo';
 
 export type ResolvedMode =
   | 'cad_centerline'
   | 'polygonal_fretwork'
+  | 'organic_curve'
   | 'contour_logo';
 
 export type CncPresetId = 'laser' | 'plasma' | 'router' | 'custom';
 export type SymmetryMode = 'none' | 'mirror_x' | 'mirror_y' | 'quad_mirror';
+export type TileSourceUnit =
+  | 'auto_cleanest'
+  | 'top_left'
+  | 'top_right'
+  | 'bottom_left'
+  | 'bottom_right';
+
+export interface TileRepeatConfig {
+  enabled: boolean;
+  cols: number;
+  rows: number;
+  sourceUnit: TileSourceUnit;
+  mirrorAlternate: boolean;
+  weldToleranceMm?: number;
+}
 
 export interface CncPresetSpec {
   id: CncPresetId;
@@ -68,6 +85,27 @@ export const CNC_PRESETS: Record<Exclude<CncPresetId, 'custom'>, CncPresetSpec> 
   },
 };
 
+export type DualViewMode = 'split' | 'centerline' | 'contour';
+
+export interface DualViewPayload {
+  available: boolean;
+  defaultView: 'centerline' | 'contour';
+  centerlineSvg: string;
+  contourSvg: string;
+}
+
+// Tunable Master Engine thresholds
+export const LINE_ART_PERIMETER_AREA_RATIO_THRESHOLD = 18.0;
+export const DASH_ASPECT_RATIO_THRESHOLD = 3.5;
+export const DASH_MAX_THICKNESS_MM = 1.2;
+export const CORNER_ANGLE_DEG_THRESHOLD = 35.0;
+export const APEX_MERGE_DIST_MM = 0.4;
+export const APEX_MAX_ANGLE_DEG = 110.0;
+export const HOLLOW_WALL_MAX_OFFSET_MM = 2.2;
+export const HOLLOW_WALL_AREA_RATIO_MIN = 0.45;
+export const MIN_MICRO_FEATURE_MM2 = 1.6;
+export const MIN_STROKE_MM = 0.35;
+
 export interface VectorizeOptions {
   /** Edge-preserving pre-smoothing radius in source pixels (recommended 0.5–1.2px). */
   smoothingRadiusPx?: number;
@@ -83,10 +121,18 @@ export interface VectorizeOptions {
   polygonalToleranceMm?: number;
   /** Symmetry enforcement across X, Y, or both axes with 0.05 mm vertex welding. */
   symmetryMode?: SymmetryMode;
+  /** Optional Master Motif / Tile Repeat tool configuration. */
+  tileRepeat?: TileRepeatConfig;
+  /** Automatic periodic repeating-grid detection & canonical motif snap in Polygonal Fretwork mode (default true). */
+  autoGridSnap?: boolean;
   /** Physical CNC machine validation thresholds (mm). */
   kerfMm?: number;
   minBridgeMm?: number;
   minHoleMm?: number;
+  /** Detect hollow/double-walled typography and collapse double walls in Centerline View (default true). */
+  hollowStrokeDetection?: boolean;
+  /** Internal recursion guard when generating synchronized Dual-View SVGs. */
+  _skipDualView?: boolean;
 }
 
 export interface CncCircle {
@@ -94,7 +140,10 @@ export interface CncCircle {
   cy: number;
   r: number;
   layer: CncLayerName;
+  fill?: string;
+  stroke?: string;
   dashed?: boolean;
+  isTypography?: boolean;
 }
 
 export interface CncPath {
@@ -105,6 +154,7 @@ export interface CncPath {
   stroke?: string;
   strokeWidth?: string;
   dashed?: boolean;
+  isTypography?: boolean;
 }
 
 export type CncWarningKind = 'thin_bridge' | 'sub_kerf_hole' | 'micro_island';
@@ -142,6 +192,7 @@ export interface CncPreprocessResult {
   /** Optional upscaled & edge-preserving smoothed RGB buffer (3 bytes/px) for multi-color graphic mode. */
   smoothedRgb: Uint8Array | null;
   isColorImage: boolean;
+  shadingNormalized: boolean;
   isoLevel: number;
   width: number;
   height: number;
@@ -178,8 +229,17 @@ export interface CncVectorResult {
   smoothingRadiusPx: number;
   minAreaPx2: number;
   symmetryMode: SymmetryMode;
+  tileRepeatApplied: boolean;
+  autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
   validation: CamValidationSummary;
   svgBytes: number;
   elapsedMs: number;
   preprocessed: CncPreprocessResult;
+  isLineArt: boolean;
+  hollowTextDetected: boolean;
+  perimeterAreaRatio: number;
+  estimatedStrokeWidthMm: number;
+  centerlineSvg: string | null;
+  contourSvg: string | null;
+  dualView: DualViewPayload | null;
 }

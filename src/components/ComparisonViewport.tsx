@@ -1,6 +1,8 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, Copy, RotateCcw, Ruler } from 'lucide-react';
-import { CncLayerName, CncVectorResult, CncWarning, Point } from '../engine/types';
+import { Check, Copy, Download, RotateCcw, Ruler } from 'lucide-react';
+import { ExportViewId } from '../engine/exportViews';
+import { extractAnchorNodesFromPathD } from '../engine/svgPostprocess';
+import { CncLayerName, CncVectorResult, CncWarning, DualViewMode, Point } from '../engine/types';
 
 type ViewportTab = 'side-by-side' | 'overlay' | 'xml';
 type ZoomLevel = 'fit' | '100' | '200';
@@ -14,11 +16,16 @@ interface ComparisonViewportProps {
   targetWidthMm: number;
   hoveredWarningId: string | null;
   selectedWarningId: string | null;
+  dualViewMode: DualViewMode;
+  exportViewLabel?: string;
+  exportXml?: string;
   result: CncVectorResult | null;
   error: string | null;
   isProcessing: boolean;
   onApplyCalibrationWidthMm: (newWidthMm: number) => void;
   onHoverWarning: (id: string | null) => void;
+  onChangeDualViewMode: (mode: DualViewMode) => void;
+  onDownloadView?: (view: ExportViewId, format: 'svg' | 'dxf') => void;
 }
 
 interface ParsedSvgCircle {
@@ -26,6 +33,7 @@ interface ParsedSvgCircle {
   cy: number;
   r: number;
   layer: CncLayerName;
+  fill: string;
   stroke: string;
   dashArray?: string;
 }
@@ -92,6 +100,7 @@ function parseCncSvgSafely(svgXml: string): ParsedCncSvg | null {
             cy,
             r,
             layer: layerId,
+            fill: c.getAttribute('fill') ?? groupFill,
             stroke: c.getAttribute('stroke') ?? groupStroke,
             dashArray: c.getAttribute('stroke-dasharray') ?? undefined,
           });
@@ -121,6 +130,20 @@ function parseCncSvgSafely(svgXml: string): ParsedCncSvg | null {
   }
 }
 
+type OverlayLayerKind = 'outer' | 'pockets' | 'score';
+
+function classifyOverlayLayer(layer: CncLayerName): OverlayLayerKind {
+  if (layer === 'outer_perimeter' || layer === 'outer_profile') return 'outer';
+  if (layer === 'inner_pockets' || layer === 'holes') return 'pockets';
+  return 'score';
+}
+
+function getOverlayLayerStroke(kind: OverlayLayerKind): string {
+  if (kind === 'outer') return '#ef4444';
+  if (kind === 'pockets') return '#3b82f6';
+  return '#22c55e';
+}
+
 export function ComparisonViewport({
   originalDataUrl,
   redDiffDataUrl,
@@ -129,18 +152,27 @@ export function ComparisonViewport({
   targetWidthMm,
   hoveredWarningId,
   selectedWarningId,
+  dualViewMode,
+  exportViewLabel,
+  exportXml,
   result,
   error,
   isProcessing,
   onApplyCalibrationWidthMm,
   onHoverWarning,
+  onChangeDualViewMode,
+  onDownloadView,
 }: ComparisonViewportProps) {
   const [viewTab, setViewTab] = useState<ViewportTab>('side-by-side');
   const [zoom, setZoom] = useState<ZoomLevel>('fit');
   const [copiedXml, setCopiedXml] = useState(false);
-  const [showHazards, setShowHazards] = useState(true);
 
-  // Overlay Diff & Calibration controls
+  // Overlay Diff independent layer visibility & calibration controls
+  const [showOuter, setShowOuter] = useState(true);
+  const [showPockets, setShowPockets] = useState(true);
+  const [showScore, setShowScore] = useState(true);
+  const [showHazards, setShowHazards] = useState(true);
+  const [showNodes, setShowNodes] = useState(true);
   const [overlaySource, setOverlaySource] = useState<OverlaySourceMode>('processed');
   const [overlayOpacity, setOverlayOpacity] = useState<number>(85);
   const [nudgeXMm, setNudgeXMm] = useState<number>(0);
@@ -149,19 +181,84 @@ export function ComparisonViewport({
   const [calibrateActive, setCalibrateActive] = useState<boolean>(false);
   const [calPtsMm, setCalPtsMm] = useState<Point[]>([]);
   const [knownDistMm, setKnownDistMm] = useState<string>('50');
+  const [wireframeOverlay, setWireframeOverlay] = useState(false);
+  const [wireframeBalance, setWireframeBalance] = useState<number>(60);
   const overlayStageRef = useRef<HTMLDivElement>(null);
 
+  const rasterWireframeOpacity = Number((1 - (wireframeBalance / 100) * 0.85).toFixed(2));
+  const vectorWireframeOpacity = Number((0.25 + (wireframeBalance / 100) * 0.75).toFixed(2));
+
+  const hasDualView = Boolean(
+    result?.dualView?.available && result.dualView.centerlineSvg && result.dualView.contourSvg,
+  );
+
+  const activeSvgXml = useMemo(() => {
+    if (!result) return '';
+    if (hasDualView && result.dualView) {
+      if (dualViewMode === 'centerline') return result.dualView.centerlineSvg;
+      if (dualViewMode === 'contour') return result.dualView.contourSvg;
+    }
+    return result.svg;
+  }, [result, hasDualView, dualViewMode]);
+
   const parsedSvg = useMemo(
-    () => (result ? parseCncSvgSafely(result.svg) : null),
+    () => (activeSvgXml ? parseCncSvgSafely(activeSvgXml) : null),
+    [activeSvgXml],
+  );
+  const parsedCenterlineSvg = useMemo(
+    () => (result?.dualView?.centerlineSvg ? parseCncSvgSafely(result.dualView.centerlineSvg) : null),
     [result],
   );
+  const parsedContourSvg = useMemo(
+    () => (result?.dualView?.contourSvg ? parseCncSvgSafely(result.dualView.contourSvg) : null),
+    [result],
+  );
+
+  const visibleOverlayCircles = useMemo(() => {
+    if (!parsedSvg) return [];
+    return parsedSvg.circles.filter((c) => {
+      const kind = classifyOverlayLayer(c.layer);
+      if (kind === 'outer') return showOuter;
+      if (kind === 'pockets') return showPockets;
+      return showScore;
+    });
+  }, [parsedSvg, showOuter, showPockets, showScore]);
+
+  const visibleOverlayPaths = useMemo(() => {
+    if (!parsedSvg) return [];
+    return parsedSvg.paths.filter((p) => {
+      const kind = classifyOverlayLayer(p.layer);
+      if (kind === 'outer') return showOuter;
+      if (kind === 'pockets') return showPockets;
+      return showScore;
+    });
+  }, [parsedSvg, showOuter, showPockets, showScore]);
+
+  const overlayAnchorNodes = useMemo(() => {
+    if (!showNodes) return [];
+    const pts: Array<{ x: number; y: number; color: string }> = [];
+    for (const p of visibleOverlayPaths) {
+      const color = getOverlayLayerStroke(classifyOverlayLayer(p.layer));
+      for (const n of extractAnchorNodesFromPathD(p.d, 0.04)) {
+        const isDup = pts.some(
+          (existing) => existing.color === color && Math.hypot(existing.x - n.x, existing.y - n.y) < 0.04,
+        );
+        if (!isDup) {
+          pts.push({ x: n.x, y: n.y, color });
+        }
+      }
+    }
+    return pts;
+  }, [showNodes, visibleOverlayPaths]);
 
   const activeSourceMode: OverlaySourceMode =
     overlaySource === 'reference' && referencePhotoUrl ? 'reference' : 'processed';
 
+  const xmlPreviewText = exportXml || activeSvgXml;
+
   const handleCopyXml = async () => {
-    if (!result?.svg) return;
-    await navigator.clipboard.writeText(result.svg);
+    if (!xmlPreviewText) return;
+    await navigator.clipboard.writeText(xmlPreviewText);
     setCopiedXml(true);
     setTimeout(() => setCopiedXml(false), 1800);
   };
@@ -244,64 +341,63 @@ export function ComparisonViewport({
     );
   };
 
-  const renderVectorSvg = () => {
-    if (!parsedSvg) {
+  const renderVectorSvg = (
+    svgDoc: ParsedCncSvg | null = parsedSvg,
+    testId = 'vector-svg-preview',
+    ariaLabel = 'Vectorized CNC SVG preview',
+  ) => {
+    if (!svgDoc) {
       return <div className="text-xs text-slate-500">No SVG output yet.</div>;
     }
 
     const { className, style } = getSizeProps();
-    const aspectRatio = `${parsedSvg.vbWidth} / ${parsedSvg.vbHeight}`;
-    const warnings = result?.validation.warnings ?? [];
+    const aspectRatio = `${svgDoc.vbWidth} / ${svgDoc.vbHeight}`;
 
     return (
       <svg
         xmlns="http://www.w3.org/2000/svg"
-        viewBox={parsedSvg.viewBox}
+        viewBox={svgDoc.viewBox}
         width={result?.pixelWidth ?? 640}
         height={result?.pixelHeight ?? 420}
         style={{ aspectRatio, ...style }}
         role="img"
-        aria-label="Vectorized CNC SVG preview"
-        data-testid="vector-svg-preview"
+        aria-label={ariaLabel}
+        data-testid={testId}
         className={`bg-white shadow-xs border border-slate-200 ${className}`}
       >
-        {parsedSvg.circles.map((c, idx) => (
-          <circle
-            key={`c-${idx}`}
-            cx={c.cx}
-            cy={c.cy}
-            r={c.r}
-            fill="none"
-            stroke={c.stroke === '#000000' ? '#0f172a' : c.stroke}
-            strokeDasharray={c.dashArray}
-            strokeWidth={1.6}
-            vectorEffect="non-scaling-stroke"
-          />
-        ))}
-        {parsedSvg.paths.map((p, idx) =>
-          p.fill && p.fill !== 'none' ? (
-            <path
-              key={`p-${idx}`}
-              d={p.d}
-              fill={p.fill === '#000000' ? '#0f172a' : p.fill}
-              fillRule={p.fillRule ?? 'evenodd'}
-              stroke="none"
+        {svgDoc.circles.map((c, idx) => {
+          const isFilled = Boolean(c.fill && c.fill !== 'none');
+          return (
+            <circle
+              key={`c-${idx}`}
+              cx={c.cx}
+              cy={c.cy}
+              r={c.r}
+              fill={isFilled ? c.fill : 'none'}
+              stroke={isFilled && c.stroke === 'none' ? 'none' : c.stroke || '#111111'}
+              strokeDasharray={c.dashArray}
+              strokeWidth={isFilled && c.stroke === 'none' ? 0 : 1.05}
+              vectorEffect="non-scaling-stroke"
             />
-          ) : (
+          );
+        })}
+        {svgDoc.paths.map((p, idx) => {
+          const isFilled = Boolean(p.fill && p.fill !== 'none');
+          return (
             <path
               key={`p-${idx}`}
               d={p.d}
-              fill="none"
-              stroke={p.stroke === '#000000' ? '#0f172a' : p.stroke}
+              fill={isFilled ? p.fill : 'none'}
+              fillRule={p.fillRule}
+              stroke={isFilled && p.stroke === 'none' ? 'none' : p.stroke || '#111111'}
               strokeDasharray={p.dashArray}
-              strokeWidth={1.6}
+              strokeWidth={isFilled && p.stroke === 'none' ? 0 : 1.05}
               strokeLinecap="round"
               strokeLinejoin="round"
               vectorEffect="non-scaling-stroke"
             />
-          ),
-        )}
-        {renderHazardOverlays(warnings, parsedSvg.vbWidth)}
+          );
+        })}
       </svg>
     );
   };
@@ -356,7 +452,9 @@ export function ComparisonViewport({
       ? 'Graphic Fill'
       : result.resolvedMode === 'polygonal_fretwork'
         ? 'Polygonal Fretwork'
-        : 'CAD Centerline'
+        : result.resolvedMode === 'organic_curve'
+          ? 'Organic Curve'
+          : 'CAD Centerline'
     : '—';
 
   return (
@@ -392,23 +490,90 @@ export function ComparisonViewport({
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
-          {viewTab !== 'xml' && warningCount > 0 && (
+        <div className="flex items-center gap-2 flex-wrap">
+          {hasDualView && (
+            <div
+              className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md"
+              role="group"
+              aria-label="Dual View Mode"
+              data-testid="dual-view-toggle"
+            >
+              {(
+                [
+                  { id: 'split', label: 'Split View' },
+                  { id: 'centerline', label: 'Centerline' },
+                  { id: 'contour', label: 'Contour' },
+                ] as const
+              ).map((dv) => (
+                <button
+                  key={dv.id}
+                  type="button"
+                  data-testid={`dual-view-${dv.id}`}
+                  aria-pressed={dualViewMode === dv.id}
+                  onClick={() => onChangeDualViewMode(dv.id)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    dualViewMode === dv.id
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {dv.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5 flex-wrap">
             <button
               type="button"
-              data-testid="toggle-hazards-btn"
-              aria-pressed={showHazards}
-              onClick={() => setShowHazards((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors ${
-                showHazards
-                  ? 'bg-amber-50 border-amber-300 text-amber-900'
-                  : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+              data-testid="wireframe-overlay-toggle"
+              aria-pressed={wireframeOverlay}
+              onClick={() => {
+                setWireframeOverlay((v) => {
+                  const next = !v;
+                  if (next && viewTab !== 'side-by-side') {
+                    setViewTab('side-by-side');
+                  }
+                  return next;
+                });
+              }}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                wireframeOverlay
+                  ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
               }`}
             >
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
-              Hazards ({warningCount})
+              Wireframe Overlay
             </button>
-          )}
+
+            {wireframeOverlay && viewTab === 'side-by-side' && (
+              <div
+                data-testid="wireframe-balance-control"
+                className="flex items-center gap-2 px-2.5 py-1 bg-slate-100 border border-slate-200 rounded-md text-[11px] text-slate-700"
+              >
+                <label htmlFor="wireframe-balance-slider" className="font-medium whitespace-nowrap">
+                  Wireframe
+                </label>
+                <input
+                  id="wireframe-balance-slider"
+                  data-testid="wireframe-balance-slider"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={wireframeBalance}
+                  onChange={(e) => setWireframeBalance(Number(e.target.value))}
+                  className="w-24 accent-slate-900 cursor-pointer"
+                />
+                <span
+                  data-testid="wireframe-balance-value"
+                  className="font-mono tabular-nums text-slate-900 w-8 text-right"
+                >
+                  {wireframeBalance}%
+                </span>
+              </div>
+            )}
+          </div>
 
           {viewTab !== 'xml' && (
             <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-md" role="group" aria-label="Zoom">
@@ -440,56 +605,190 @@ export function ComparisonViewport({
 
       {/* Maximized Viewport Body */}
       {viewTab === 'side-by-side' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 flex-1 min-h-[420px]">
+        <div
+          className={`grid grid-cols-1 gap-3 flex-1 min-h-[420px] ${
+            hasDualView && dualViewMode === 'split' ? 'md:grid-cols-3' : 'md:grid-cols-2'
+          }`}
+        >
           <div className="bg-white border border-slate-200 rounded-md flex flex-col overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between text-xs">
-              <span className="font-semibold text-slate-900">Original Raster</span>
+              <span className="font-semibold text-slate-900">
+                {wireframeOverlay ? 'Original Raster + Wireframe' : 'Original Raster'}
+              </span>
               <span className="font-mono tabular-nums text-slate-500">
                 {result
                   ? `${result.originalWidth}×${result.originalHeight} px (${result.upscaleFactor}×)`
                   : ''}
               </span>
             </div>
-            <div className="flex-1 checkerboard-surface p-3 flex items-center justify-center overflow-auto">
-              {renderRasterImg(originalDataUrl, 'Original raster source', 'original-raster-preview')}
+            <div className="flex-1 bg-white p-3 flex items-center justify-center overflow-auto">
+              {wireframeOverlay && parsedSvg && originalDataUrl ? (
+                <div className="relative inline-block" data-testid="wireframe-overlay-stage">
+                  <img
+                    src={originalDataUrl}
+                    alt="Original raster source"
+                    data-testid="original-raster-preview"
+                    style={{ ...getSizeProps().style, opacity: rasterWireframeOpacity }}
+                    referrerPolicy="no-referrer"
+                    className={`block bg-white shadow-xs border border-slate-200 ${getSizeProps().className}`}
+                  />
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    viewBox={parsedSvg.viewBox}
+                    data-testid="wireframe-overlay-svg"
+                    style={{ opacity: vectorWireframeOpacity }}
+                    className="absolute inset-0 w-full h-full pointer-events-none"
+                  >
+                    {parsedSvg.circles.map((c, idx) => (
+                      <circle
+                        key={`wc-${idx}`}
+                        cx={c.cx}
+                        cy={c.cy}
+                        r={c.r}
+                        fill="none"
+                        stroke={getOverlayLayerStroke(classifyOverlayLayer(c.layer))}
+                        strokeDasharray={c.dashArray}
+                        strokeWidth={1.65}
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+                    {parsedSvg.paths.map((p, idx) => (
+                      <path
+                        key={`wp-${idx}`}
+                        d={p.d}
+                        fill="none"
+                        stroke={getOverlayLayerStroke(classifyOverlayLayer(p.layer))}
+                        strokeDasharray={p.dashArray}
+                        strokeWidth={1.65}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+                  </svg>
+                </div>
+              ) : (
+                renderRasterImg(originalDataUrl, 'Original raster source', 'original-raster-preview')
+              )}
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-md flex flex-col overflow-hidden">
-            <div className="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-slate-900">
-                {result?.resolvedMode === 'contour_logo'
-                  ? 'Graphic Fill SVG'
-                  : result?.resolvedMode === 'polygonal_fretwork'
-                    ? 'Polygonal Fretwork CAM SVG'
-                    : 'CAD Centerline CAM SVG'}{' '}
-                {isProcessing ? '(Updating...)' : ''}
-              </span>
-              {result?.resolvedMode !== 'contour_logo' ? (
-                <div className="flex items-center gap-2.5 text-[11px] text-slate-600">
-                  <span className="inline-flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-[#FF0000] inline-block" />
-                    Outer
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-[#0000FF] inline-block" />
-                    Pocket
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <span className="w-2 h-2 rounded-full bg-[#00AA00] inline-block" />
-                    Score
-                  </span>
+          {hasDualView && dualViewMode === 'split' ? (
+            <>
+              <div className="bg-white border border-slate-200 rounded-md flex flex-col overflow-hidden">
+                <div className="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-900">Centerline View</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono tabular-nums text-slate-500">
+                      {parsedCenterlineSvg
+                        ? `${parsedCenterlineSvg.widthAttr} × ${parsedCenterlineSvg.heightAttr}`
+                        : ''}
+                    </span>
+                    {onDownloadView && parsedCenterlineSvg && (
+                      <div className="inline-flex items-center gap-1 ml-1">
+                        <button
+                          type="button"
+                          data-testid="pane-download-centerline-svg"
+                          onClick={() => onDownloadView('centerline_only', 'svg')}
+                          title="Download Centerline View Only (SVG)"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded transition-colors"
+                        >
+                          <Download className="w-2.5 h-2.5" aria-hidden="true" />
+                          SVG
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="pane-download-centerline-dxf"
+                          onClick={() => onDownloadView('centerline_only', 'dxf')}
+                          title="Download Centerline View Only (DXF)"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded transition-colors"
+                        >
+                          <Download className="w-2.5 h-2.5" aria-hidden="true" />
+                          DXF
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
-              ) : (
+                <div className="flex-1 bg-white p-3 flex items-center justify-center overflow-auto">
+                  {renderVectorSvg(
+                    parsedCenterlineSvg,
+                    'dual-centerline-preview',
+                    'Centerline single-path CNC SVG preview',
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-md flex flex-col overflow-hidden">
+                <div className="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-slate-900">Contour View</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono tabular-nums text-slate-500">
+                      {parsedContourSvg
+                        ? `${parsedContourSvg.widthAttr} × ${parsedContourSvg.heightAttr}`
+                        : ''}
+                    </span>
+                    {onDownloadView && parsedContourSvg && (
+                      <div className="inline-flex items-center gap-1 ml-1">
+                        <button
+                          type="button"
+                          data-testid="pane-download-contour-svg"
+                          onClick={() => onDownloadView('contour_only', 'svg')}
+                          title="Download Contour View Only (SVG)"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded transition-colors"
+                        >
+                          <Download className="w-2.5 h-2.5" aria-hidden="true" />
+                          SVG
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="pane-download-contour-dxf"
+                          onClick={() => onDownloadView('contour_only', 'dxf')}
+                          title="Download Contour View Only (DXF)"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded transition-colors"
+                        >
+                          <Download className="w-2.5 h-2.5" aria-hidden="true" />
+                          DXF
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex-1 bg-white p-3 flex items-center justify-center overflow-auto">
+                  {renderVectorSvg(
+                    parsedContourSvg,
+                    'dual-contour-preview',
+                    'Contour cutout CNC SVG preview',
+                  )}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="bg-white border border-slate-200 rounded-md flex flex-col overflow-hidden">
+              <div className="px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-900">
+                  {hasDualView && dualViewMode === 'centerline'
+                    ? 'Centerline View (Single Path)'
+                    : hasDualView && dualViewMode === 'contour'
+                      ? 'Contour / Cutout View'
+                      : result?.resolvedMode === 'contour_logo'
+                        ? 'Graphic Fill SVG'
+                        : result?.resolvedMode === 'polygonal_fretwork'
+                          ? 'Polygonal Fretwork SVG'
+                          : result?.resolvedMode === 'organic_curve'
+                            ? 'Organic Curve SVG'
+                            : 'CAD Centerline SVG'}{' '}
+                  {isProcessing ? '(Updating...)' : ''}
+                </span>
                 <span className="font-mono tabular-nums text-slate-500">
                   {parsedSvg ? `${parsedSvg.widthAttr} × ${parsedSvg.heightAttr}` : ''}
                 </span>
-              )}
+              </div>
+              <div className="flex-1 bg-white p-3 flex items-center justify-center overflow-auto">
+                {renderVectorSvg()}
+              </div>
             </div>
-            <div className="flex-1 checkerboard-surface p-3 flex items-center justify-center overflow-auto">
-              {renderVectorSvg()}
-            </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -542,6 +841,81 @@ export function ComparisonViewport({
               >
                 <Ruler className="w-3 h-3" aria-hidden="true" />
                 {calibrateActive ? 'Cancel Calibrate' : '2-Point Calibrate'}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Overlay CAM Layers">
+              <button
+                type="button"
+                data-testid="overlay-toggle-outer"
+                aria-pressed={showOuter}
+                onClick={() => setShowOuter((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                  showOuter
+                    ? 'bg-red-50 border-red-300 text-red-900'
+                    : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-red-500 inline-block" aria-hidden="true" />
+                Outer
+              </button>
+              <button
+                type="button"
+                data-testid="overlay-toggle-pockets"
+                aria-pressed={showPockets}
+                onClick={() => setShowPockets((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                  showPockets
+                    ? 'bg-blue-50 border-blue-300 text-blue-900'
+                    : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-blue-500 inline-block" aria-hidden="true" />
+                Pockets
+              </button>
+              <button
+                type="button"
+                data-testid="overlay-toggle-score"
+                aria-pressed={showScore}
+                onClick={() => setShowScore((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                  showScore
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                    : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-green-500 inline-block" aria-hidden="true" />
+                Score
+              </button>
+              <button
+                type="button"
+                data-testid="overlay-toggle-hazards"
+                aria-pressed={showHazards}
+                onClick={() => setShowHazards((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                  showHazards
+                    ? 'bg-amber-50 border-amber-300 text-amber-900'
+                    : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-amber-500 inline-block" aria-hidden="true" />
+                Hazards ({warningCount})
+              </button>
+              <button
+                type="button"
+                data-testid="overlay-toggle-nodes"
+                aria-pressed={showNodes}
+                onClick={() => setShowNodes((v) => !v)}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                  showNodes
+                    ? 'bg-yellow-50 border-yellow-400 text-yellow-900'
+                    : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full bg-yellow-400 border border-slate-700 inline-block" aria-hidden="true" />
+                <span>
+                  Nodes (<span data-testid="overlay-node-count">{overlayAnchorNodes.length}</span>)
+                </span>
               </button>
             </div>
 
@@ -685,33 +1059,49 @@ export function ComparisonViewport({
                   style={{ opacity: overlayOpacity / 100 }}
                   className="absolute inset-0 w-full h-full pointer-events-none"
                 >
-                  {parsedSvg.circles.map((c, idx) => (
+                  {visibleOverlayCircles.map((c, idx) => (
                     <circle
                       key={`oc-${idx}`}
                       cx={c.cx}
                       cy={c.cy}
                       r={c.r}
                       fill="none"
-                      stroke="#22d3ee"
+                      stroke={getOverlayLayerStroke(classifyOverlayLayer(c.layer))}
                       strokeDasharray={c.dashArray}
-                      strokeWidth={1.75}
+                      strokeWidth={1.65}
                       vectorEffect="non-scaling-stroke"
                     />
                   ))}
-                  {parsedSvg.paths.map((p, idx) => (
+                  {visibleOverlayPaths.map((p, idx) => (
                     <path
                       key={`op-${idx}`}
                       d={p.d}
                       fill="none"
-                      stroke="#22d3ee"
+                      stroke={getOverlayLayerStroke(classifyOverlayLayer(p.layer))}
                       strokeDasharray={p.dashArray}
-                      strokeWidth={1.75}
+                      strokeWidth={1.65}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       vectorEffect="non-scaling-stroke"
                     />
                   ))}
-                  {renderHazardOverlays(result?.validation.warnings ?? [], parsedSvg.vbWidth)}
+                  {showHazards && renderHazardOverlays(result?.validation.warnings ?? [], parsedSvg.vbWidth)}
+                  {showNodes && overlayAnchorNodes.length > 0 && (
+                    <g data-testid="overlay-anchor-nodes">
+                      {overlayAnchorNodes.map((pt, idx) => (
+                        <circle
+                          key={`node-${idx}`}
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={Math.max(0.45, parsedSvg.vbWidth * 0.004)}
+                          fill="#facc15"
+                          stroke="#0f172a"
+                          strokeWidth={0.8}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      ))}
+                    </g>
+                  )}
                   {calPtsMm.map((pt, idx) => (
                     <circle
                       key={`cal-${idx}`}
@@ -747,12 +1137,13 @@ export function ComparisonViewport({
         <div className="bg-white border border-slate-200 rounded-md flex flex-col flex-1 min-h-[420px] overflow-hidden">
           <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between text-xs">
             <span className="font-semibold text-slate-900">
-              CAM-Ready SVG XML (Millimeter Units &amp; Layered &lt;g&gt;)
+              CAM-Ready SVG XML
+              {exportViewLabel ? ` · ${exportViewLabel}` : ''}
             </span>
             <button
               type="button"
               onClick={handleCopyXml}
-              disabled={!result?.svg}
+              disabled={!xmlPreviewText}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 border border-slate-200 rounded text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
             >
               {copiedXml ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
@@ -763,7 +1154,7 @@ export function ComparisonViewport({
             data-testid="svg-xml-code"
             className="flex-1 p-4 text-xs font-mono text-slate-800 bg-slate-50 overflow-auto leading-relaxed whitespace-pre-wrap break-all"
           >
-            {result?.svg || 'No SVG generated yet.'}
+            {xmlPreviewText || 'No SVG generated yet.'}
           </pre>
         </div>
       )}
@@ -834,6 +1225,22 @@ export function ComparisonViewport({
             {result ? `${result.elapsedMs.toFixed(1)} ms` : '—'}
           </strong>
         </span>
+        {result?.isLineArt && (
+          <>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="font-mono text-slate-700" data-testid="metric-line-art">
+              Line-Art (P²/A {Math.round(result.perimeterAreaRatio)})
+            </span>
+          </>
+        )}
+        {result?.hollowTextDetected && (
+          <>
+            <span aria-hidden="true" className="text-slate-300">·</span>
+            <span className="font-mono text-slate-700" data-testid="metric-hollow-text">
+              Hollow / Outlined Text
+            </span>
+          </>
+        )}
       </div>
     </main>
   );

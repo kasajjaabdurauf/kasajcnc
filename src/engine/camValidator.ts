@@ -11,11 +11,13 @@ interface BoundarySample {
   y: number;
   contourId: number;
   isOuter: boolean;
+  isTypography: boolean;
 }
 
 interface ContourPolyline {
   contourId: number;
   isOuter: boolean;
+  isTypography: boolean;
   pts: Point[];
   minX: number;
   maxX: number;
@@ -180,6 +182,7 @@ export function validateCamManufacturability(params: {
   let nextContourId = 1;
 
   const addCircleContour = (c: CncCircle, isOuter: boolean) => {
+    const isTypography = Boolean(c.isTypography);
     const diam = c.r * 2;
     const cid = nextContourId++;
     const pts: Point[] = [];
@@ -190,6 +193,7 @@ export function validateCamManufacturability(params: {
     contours.push({
       contourId: cid,
       isOuter,
+      isTypography,
       pts,
       minX: c.cx - c.r,
       maxX: c.cx + c.r,
@@ -197,6 +201,8 @@ export function validateCamManufacturability(params: {
       maxY: c.cy + c.r,
       areaMm2: Math.PI * c.r * c.r,
     });
+
+    if (isTypography) return;
 
     const minAllowed = Math.max(kerfMm, minHoleMm);
     if (!isOuter && diam < minAllowed) {
@@ -236,6 +242,7 @@ export function validateCamManufacturability(params: {
 
   const addPathContours = (paths: CncPath[], isOuter: boolean) => {
     for (const p of paths) {
+      const isTypography = Boolean(p.isTypography);
       const polys = samplePathPolylinesMm(p.d);
       for (const pts of polys) {
         if (pts.length < 3) continue;
@@ -259,6 +266,7 @@ export function validateCamManufacturability(params: {
         contours.push({
           contourId: cid,
           isOuter,
+          isTypography,
           pts,
           minX,
           maxX,
@@ -266,6 +274,8 @@ export function validateCamManufacturability(params: {
           maxY,
           areaMm2: area,
         });
+
+        if (isTypography) continue;
 
         const cx = (minX + maxX) * 0.5;
         const cy = (minY + maxY) * 0.5;
@@ -326,7 +336,13 @@ export function validateCamManufacturability(params: {
           const sx = p0.x + (p1.x - p0.x) * t;
           const sy = p0.y + (p1.y - p0.y) * t;
           const idx = samples.length;
-          samples.push({ x: sx, y: sy, contourId: c.contourId, isOuter: c.isOuter });
+          samples.push({
+            x: sx,
+            y: sy,
+            contourId: c.contourId,
+            isOuter: c.isOuter,
+            isTypography: c.isTypography,
+          });
           const gx = Math.floor(sx / cellSize);
           const gy = Math.floor(sy / cellSize);
           const key = `${gx}:${gy}`;
@@ -342,6 +358,7 @@ export function validateCamManufacturability(params: {
 
     for (let i = 0; i < samples.length; i++) {
       const a = samples[i];
+      if (a.isTypography) continue;
       const gx = Math.floor(a.x / cellSize);
       const gy = Math.floor(a.y / cellSize);
       for (let dy = -1; dy <= 1; dy++) {
@@ -351,7 +368,7 @@ export function validateCamManufacturability(params: {
           for (const j of bucket) {
             if (j <= i) continue;
             const b = samples[j];
-            if (a.contourId === b.contourId) continue;
+            if (b.isTypography || a.contourId === b.contourId) continue;
             // Skip outer-to-outer checks unless close parts
             const d2 = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y);
             if (d2 >= thrSq || d2 < 1e-6) continue;

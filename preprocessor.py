@@ -37,6 +37,7 @@ class PreprocessResult:
     otsu_threshold: float
     smoothing_radius_px: float = 0.0
     rgb: np.ndarray | None = None
+    shading_normalized: bool = False
 
 
 def compute_auto_min_area_px2(orig_w: int, orig_h: int) -> int:
@@ -128,6 +129,21 @@ def _has_uneven_illumination(gray: np.ndarray) -> bool:
     return (max(bg_means) - min(bg_means) > 32.0) if len(bg_means) >= 2 else False
 
 
+def _has_smooth_shading_gradient(gray: np.ndarray) -> bool:
+    h, w = gray.shape[:2]
+    if w < 24 or h < 24:
+        return False
+    g = gray[::2, ::2].astype(np.float32)
+    if g.shape[0] < 4 or g.shape[1] < 4:
+        return False
+    gx = np.abs(g[:, 1:] - g[:, :-1])
+    gy = np.abs(g[1:, :] - g[:-1, :])
+    gentle_x = np.count_nonzero((gx > 0.4) & (gx < 18.0))
+    gentle_y = np.count_nonzero((gy > 0.4) & (gy < 18.0))
+    total = float(g.shape[0] * g.shape[1])
+    return float(gentle_x + gentle_y) / (2.0 * max(1.0, total)) > 0.04
+
+
 def preprocess_for_cnc(
     source: ImageSource,
     target_longest_px: int = 2400,
@@ -171,24 +187,50 @@ def preprocess_for_cnc(
     sharpened = cv2.addWeighted(gray, 1.42, blur, -0.42, 0.0)
     smoothed = cv2.bilateralFilter(sharpened, d=5, sigmaColor=32, sigmaSpace=32) if resolved_smooth > 0.05 else sharpened
 
-    otsu_val, thresh_inv = cv2.threshold(
-        smoothed, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
-    )
-    if _has_uneven_illumination(smoothed):
-        win = max(15, int(round(31 * upscale_factor)) | 1)
-        thresh_inv = cv2.adaptiveThreshold(
-            smoothed, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, win, 10
-        )
+    needs_shading_norm = _has_uneven_illumination(smoothed) or _has_smooth_shading_gradient(smoothed)
+    working_gray = smoothed
+    if needs_shading_norm:
+        min_dim = min(width, height)
+        ds = max(1, min_dim // 180)
+        dw = max(16, (width + ds - 1) // ds)
+        dh = max(16, (height + ds - 1) // ds)
+        small_gray = smoothed if ds == 1 else cv2.resize(smoothed, (dw, dh), interpolation=cv2.INTER_AREA)
+        k_size = max(19, int(round(min(dw, dh) * 0.88)) | 1)
+        morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+        small_bg = cv2.morphologyEx(small_gray, cv2.MORPH_CLOSE, morph_kernel)
+        bg_field = small_bg if ds == 1 else cv2.resize(small_bg, (width, height), interpolation=cv2.INTER_LINEAR)
+        working_gray = cv2.divide(smoothed, np.maximum(bg_field, 24).astype(np.uint8), scale=255.0)
 
-    # Normalize polarity if input was light linework on dark background.
+    otsu_val, thresh_inv = cv2.threshold(
+        working_gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+    )
+    if needs_shading_norm:
+        win = max(15, int(round(31 * upscale_factor)) | 1)
+        adaptive_mask = cv2.adaptiveThreshold(
+            working_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, win, 10
+        )
+        wg_f = working_gray.astype(np.float32)
+        local_mean = cv2.boxFilter(wg_f, -1, (win, win))
+        local_sq = cv2.boxFilter(wg_f * wg_f, -1, (win, win))
+        local_std = np.sqrt(np.maximum(0.0, local_sq - local_mean * local_mean))
+        thresh_inv = np.where(local_std < 18.0, thresh_inv, adaptive_mask).astype(np.uint8)
+
+    # Border-aware polarity normalization: keep dark framed plates surrounded by bright outer margins intact
+    border_samples = np.concatenate([
+        working_gray[0, :],
+        working_gray[-1, :],
+        working_gray[:, 0],
+        working_gray[:, -1],
+    ])
+    border_bright_ratio = float(np.count_nonzero(border_samples > 165)) / float(max(1, len(border_samples)))
     fg_ratio = float(np.count_nonzero(thresh_inv)) / float(width * height)
-    inverted = fg_ratio > 0.55
+    inverted = fg_ratio > 0.55 and border_bright_ratio < 0.65
     if inverted:
         thresh_inv = cv2.bitwise_not(thresh_inv)
-        ink_field = smoothed.copy()
+        ink_field = working_gray.copy()
         iso_level = float(otsu_val)
     else:
-        ink_field = (255 - smoothed).astype(np.uint8)
+        ink_field = (255 - working_gray).astype(np.uint8)
         iso_level = float(255.0 - float(otsu_val))
 
     kernel = np.ones((2, 2), dtype=np.uint8)
@@ -203,7 +245,7 @@ def preprocess_for_cnc(
 
     return PreprocessResult(
         binary_mask=binary_mask,
-        grayscale=smoothed,
+        grayscale=working_gray,
         ink_field=ink_field,
         iso_level=iso_level,
         png_bytes=buf.getvalue(),
@@ -215,5 +257,6 @@ def preprocess_for_cnc(
         otsu_threshold=float(otsu_val),
         smoothing_radius_px=float(resolved_smooth),
         rgb=rgb,
+        shading_normalized=bool(needs_shading_norm),
     )
 

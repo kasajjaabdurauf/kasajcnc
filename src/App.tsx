@@ -5,14 +5,22 @@ import { PythonEngineView } from './components/PythonEngineView';
 import { RunGuideView } from './components/RunGuideView';
 import { ActiveTab, TopBar } from './components/TopBar';
 import { exportCncSvgToDxf } from './engine/dxfExporter';
+import {
+  buildExportFilename,
+  ExportViewId,
+  getAvailableExportViews,
+  resolveExportViewPayload,
+} from './engine/exportViews';
 import { buildRedDiffRasterBuffer, preprocessForCnc } from './engine/preprocessor';
 import { rasterBufferToDataUrl, SAMPLE_FIXTURES } from './engine/samples';
 import {
   CNC_PRESETS,
   CncPresetId,
+  DualViewMode,
   EngineMode,
   RasterBuffer,
   SymmetryMode,
+  TileRepeatConfig,
 } from './engine/types';
 import { vectorizeCncRaster } from './engine/vectorizer';
 
@@ -61,13 +69,25 @@ export default function App() {
   const [mode, setMode] = useState<EngineMode>('auto');
   const [angleSnap, setAngleSnap] = useState<boolean>(true);
   const [snapHoleDiameters, setSnapHoleDiameters] = useState<boolean>(true);
+  const [autoGridSnap, setAutoGridSnap] = useState<boolean>(true);
+  const [hollowStrokeDetection, setHollowStrokeDetection] = useState<boolean>(true);
   const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>('none');
+  const [tileRepeat, setTileRepeat] = useState<TileRepeatConfig>({
+    enabled: false,
+    cols: 2,
+    rows: 2,
+    sourceUnit: 'auto_cleanest',
+    mirrorAlternate: false,
+    weldToleranceMm: 0.05,
+  });
   const [cncPreset, setCncPreset] = useState<CncPresetId>('laser');
   const [kerfMm, setKerfMm] = useState<number>(CNC_PRESETS.laser.kerfMm);
   const [minBridgeMm, setMinBridgeMm] = useState<number>(CNC_PRESETS.laser.minBridgeMm);
   const [minHoleMm, setMinHoleMm] = useState<number>(CNC_PRESETS.laser.minHoleMm);
   const [hoveredWarningId, setHoveredWarningId] = useState<string | null>(null);
   const [selectedWarningId, setSelectedWarningId] = useState<string | null>(null);
+  const [dualViewMode, setDualViewMode] = useState<DualViewMode>('split');
+  const [exportView, setExportView] = useState<ExportViewId>('active');
   const [sourceBuffer, setSourceBuffer] = useState<RasterBuffer>(() => initialSample.buildBuffer());
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -87,7 +107,10 @@ export default function App() {
       const output = vectorizeCncRaster(sourceBuffer, targetWidthMm, mode, preprocessed, {
         angleSnap,
         snapHoleDiameters,
+        autoGridSnap,
+        hollowStrokeDetection,
         symmetryMode,
+        tileRepeat,
         kerfMm,
         minBridgeMm,
         minHoleMm,
@@ -106,7 +129,10 @@ export default function App() {
     preprocessed,
     angleSnap,
     snapHoleDiameters,
+    autoGridSnap,
+    hollowStrokeDetection,
     symmetryMode,
+    tileRepeat,
     kerfMm,
     minBridgeMm,
     minHoleMm,
@@ -169,27 +195,111 @@ export default function App() {
   const getDownloadBaseName = () =>
     uploadedFilename ? uploadedFilename.replace(/\.[^.]+$/, '') : activeSampleId || 'cnc-part';
 
-  const handleDownloadSvg = () => {
-    if (!result?.svg) return;
-    const blob = new Blob([result.svg], { type: 'image/svg+xml;charset=utf-8' });
+  const exportViewOptions = useMemo(
+    () => getAvailableExportViews(result, dualViewMode),
+    [result, dualViewMode],
+  );
+
+  const effectiveExportView: ExportViewId = useMemo(() => {
+    const match = exportViewOptions.find((o) => o.id === exportView);
+    return match && match.available ? exportView : 'active';
+  }, [exportViewOptions, exportView]);
+
+  const resolveViewForDownload = (viewId: ExportViewId) => {
+    if (!result) return null;
+    return resolveExportViewPayload({
+      exportView: viewId,
+      dualViewMode,
+      result,
+      getFallbackCenterlineSvg: () => {
+        try {
+          return vectorizeCncRaster(sourceBuffer, targetWidthMm, 'cad_centerline', preprocessed, {
+            angleSnap,
+            snapHoleDiameters,
+            autoGridSnap,
+            hollowStrokeDetection,
+            symmetryMode,
+            tileRepeat,
+            kerfMm,
+            minBridgeMm,
+            minHoleMm,
+            _skipDualView: true,
+          }).svg;
+        } catch {
+          return null;
+        }
+      },
+      getFallbackContourSvg: () => {
+        try {
+          return vectorizeCncRaster(sourceBuffer, targetWidthMm, 'polygonal_fretwork', preprocessed, {
+            angleSnap,
+            snapHoleDiameters,
+            autoGridSnap,
+            hollowStrokeDetection,
+            symmetryMode,
+            tileRepeat,
+            kerfMm,
+            minBridgeMm,
+            minHoleMm,
+            _skipDualView: true,
+          }).svg;
+        } catch {
+          return null;
+        }
+      },
+    });
+  };
+
+  const resolvedExport = useMemo(
+    () => resolveViewForDownload(effectiveExportView),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      result,
+      effectiveExportView,
+      dualViewMode,
+      sourceBuffer,
+      targetWidthMm,
+      preprocessed,
+      angleSnap,
+      snapHoleDiameters,
+      autoGridSnap,
+      hollowStrokeDetection,
+      symmetryMode,
+      tileRepeat,
+      kerfMm,
+      minBridgeMm,
+      minHoleMm,
+    ],
+  );
+
+  const triggerDownload = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${getDownloadBaseName()}-${targetWidthMm}mm.svg`;
+    link.download = filename;
     link.click();
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadSpecificView = (viewId: ExportViewId, format: 'svg' | 'dxf') => {
+    const payload = viewId === effectiveExportView ? resolvedExport : resolveViewForDownload(viewId);
+    if (!payload?.svg) return;
+    const filename = buildExportFilename(getDownloadBaseName(), targetWidthMm, payload.suffix, format);
+    if (format === 'svg') {
+      triggerDownload(payload.svg, filename, 'image/svg+xml;charset=utf-8');
+    } else {
+      const dxf = exportCncSvgToDxf(payload.svg);
+      triggerDownload(dxf, filename, 'application/dxf;charset=utf-8');
+    }
+  };
+
+  const handleDownloadSvg = () => {
+    handleDownloadSpecificView(effectiveExportView, 'svg');
+  };
+
   const handleDownloadDxf = () => {
-    if (!result?.svg) return;
-    const dxf = exportCncSvgToDxf(result.svg);
-    const blob = new Blob([dxf], { type: 'application/dxf;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${getDownloadBaseName()}-${targetWidthMm}mm.dxf`;
-    link.click();
-    URL.revokeObjectURL(url);
+    handleDownloadSpecificView(effectiveExportView, 'dxf');
   };
 
   return (
@@ -199,9 +309,12 @@ export default function App() {
         sidebarCollapsed={sidebarCollapsed}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
         onSelectTab={setActiveTab}
+        exportView={effectiveExportView}
+        exportViewOptions={exportViewOptions}
+        onChangeExportView={setExportView}
         onDownloadSvg={handleDownloadSvg}
         onDownloadDxf={handleDownloadDxf}
-        canDownload={Boolean(result?.svg)}
+        canDownload={Boolean(resolvedExport?.svg)}
       />
 
       {activeTab === 'workbench' && (
@@ -215,7 +328,10 @@ export default function App() {
             mode={mode}
             angleSnap={angleSnap}
             snapHoleDiameters={snapHoleDiameters}
+            autoGridSnap={autoGridSnap}
+            hollowStrokeDetection={hollowStrokeDetection}
             symmetryMode={symmetryMode}
+            tileRepeat={tileRepeat}
             cncPreset={cncPreset}
             kerfMm={kerfMm}
             minBridgeMm={minBridgeMm}
@@ -231,7 +347,10 @@ export default function App() {
             onChangeMode={setMode}
             onChangeAngleSnap={setAngleSnap}
             onChangeSnapHoleDiameters={setSnapHoleDiameters}
+            onChangeAutoGridSnap={setAutoGridSnap}
+            onChangeHollowStrokeDetection={setHollowStrokeDetection}
             onChangeSymmetryMode={setSymmetryMode}
+            onChangeTileRepeat={setTileRepeat}
             onChangeCncPreset={handleChangeCncPreset}
             onChangeKerfMm={(v) => {
               setCncPreset('custom');
@@ -256,11 +375,16 @@ export default function App() {
             targetWidthMm={targetWidthMm}
             hoveredWarningId={hoveredWarningId}
             selectedWarningId={selectedWarningId}
+            dualViewMode={dualViewMode}
+            exportViewLabel={resolvedExport?.label}
+            exportXml={resolvedExport?.svg}
             result={result}
             error={error}
             isProcessing={isProcessing}
             onApplyCalibrationWidthMm={setTargetWidthMm}
             onHoverWarning={setHoveredWarningId}
+            onChangeDualViewMode={setDualViewMode}
+            onDownloadView={handleDownloadSpecificView}
           />
         </div>
       )}

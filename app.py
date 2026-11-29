@@ -11,12 +11,19 @@ from typing import Literal
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from vectorizer import EngineMode, SymmetryMode, export_dxf, vectorize_cnc
+from vectorizer import (
+    EngineMode,
+    SymmetryMode,
+    TileRepeatConfig,
+    TileSourceUnit,
+    export_dxf,
+    vectorize_cnc,
+)
 
 app = FastAPI(
     title="VectorForge CNC CAD/CAM Reconstruction Engine",
-    description="Deterministic CNC CAD Centerline, Polygonal Fretwork, Graphic Contour, Shapely CAM Validator, and R2010 DXF exporter.",
-    version="4.0.0",
+    description="Deterministic CNC CAD Centerline, Polygonal Fretwork, Organic Curve, Graphic Contour, Shapely CAM Validator, and R2010 DXF exporter.",
+    version="4.1.0",
 )
 
 ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -39,6 +46,13 @@ async def vectorize_endpoint(
     symmetry_mode: SymmetryMode = Form("none"),
     angle_snap: bool = Form(True),
     snap_hole_diameters: bool = Form(True),
+    auto_grid_snap: bool = Form(True),
+    tile_repeat_enabled: bool = Form(False),
+    tile_cols: int = Form(2),
+    tile_rows: int = Form(2),
+    tile_source_unit: TileSourceUnit = Form("auto_cleanest"),
+    tile_mirror_alternate: bool = Form(False),
+    hollow_stroke_detection: bool = Form(True),
     response_format: Literal["json", "svg", "dxf"] = Form("json"),
 ) -> Response:
     """Reconstruct CAD/CAM SVG or R2010 DXF geometry in millimeters with manufacturability checks."""
@@ -62,6 +76,14 @@ async def vectorize_endpoint(
 
     started = time.perf_counter()
     try:
+        tile_cfg = TileRepeatConfig(
+            enabled=tile_repeat_enabled,
+            cols=tile_cols,
+            rows=tile_rows,
+            source_unit=tile_source_unit,
+            mirror_alternate=tile_mirror_alternate,
+            weld_tolerance_mm=0.05,
+        )
         result = vectorize_cnc(
             raw_bytes,
             target_width_mm=target_width_mm,
@@ -72,6 +94,9 @@ async def vectorize_endpoint(
             symmetry_mode=symmetry_mode,
             angle_snap=angle_snap,
             snap_hole_diameters=snap_hole_diameters,
+            tile_repeat=tile_cfg,
+            auto_grid_snap=auto_grid_snap,
+            hollow_stroke_detection=hollow_stroke_detection,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -118,11 +143,22 @@ async def vectorize_endpoint(
             "bezier_count": result.bezier_count,
             "deduped_segments": result.deduped_segments,
             "symmetry_mode": result.symmetry_mode,
+            "tile_repeat_applied": result.tile_repeat_applied,
+            "auto_grid_detected": result.auto_grid_detected,
+            "palette_colors": result.palette_colors,
+            "shading_normalized": result.preprocessed.shading_normalized,
             "validation": asdict(result.validation),
             "otsu_threshold": result.preprocessed.otsu_threshold,
             "svg_bytes": len(result.svg.encode("utf-8")),
             "elapsed_ms": elapsed_ms,
             "preprocessed_data_url": f"data:image/png;base64,{preprocessed_b64}",
+            "is_line_art": result.is_line_art,
+            "hollow_text_detected": result.hollow_text_detected,
+            "perimeter_area_ratio": result.perimeter_area_ratio,
+            "estimated_stroke_width_mm": result.estimated_stroke_width_mm,
+            "centerline_svg": result.centerline_svg,
+            "contour_svg": result.contour_svg,
+            "dual_view": result.dual_view,
         }
     )
 
@@ -177,7 +213,7 @@ _INDEX_HTML = """<!doctype html>
     .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; flex: 1; }
     .pane { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; min-height: 460px; }
     .pane-head { padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; display: flex; justify-content: space-between; }
-    .pane-body { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; background: #f8fafc; overflow: auto; }
+    .pane-body { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; background: #ffffff; overflow: auto; }
     .pane-body img, .pane-body svg { max-width: 100%; max-height: 64vh; height: auto; background: #fff; border: 1px solid var(--border); }
     pre { margin: 0; padding: 16px; font-size: 12px; font-family: ui-monospace, monospace; background: #f8fafc; overflow: auto; flex: 1; white-space: pre-wrap; word-break: break-all; }
     .warn-box { font-size: 12px; padding: 10px; border-radius: 6px; background: #fffbeb; border: 1px solid #fde68a; color: #78350f; }
@@ -188,6 +224,14 @@ _INDEX_HTML = """<!doctype html>
   <header>
     <h1>VectorForge CNC CAD/CAM Engine</h1>
     <div class="actions">
+      <select id="exportViewSelect" class="btn" disabled aria-label="Export View">
+        <option value="active">Active View</option>
+        <option value="centerline_only">Centerline View Only</option>
+        <option value="contour_only">Contour View Only</option>
+        <option value="outer_only">Outer Perimeter Only</option>
+        <option value="pockets_only">Inner Pockets Only</option>
+        <option value="score_only">Score / Etch Only</option>
+      </select>
       <button id="downloadDxfBtn" class="btn" disabled>Download DXF</button>
       <button id="downloadBtn" class="btn btn-primary" disabled>Download SVG</button>
     </div>
@@ -201,9 +245,10 @@ _INDEX_HTML = """<!doctype html>
       <div>
         <label for="modeSelect">Reconstruction Mode</label>
         <select id="modeSelect">
-          <option value="auto" selected>Auto (CAD / Fretwork / Graphic)</option>
+          <option value="auto" selected>Auto (CAD / Fretwork / Organic / Graphic)</option>
           <option value="cad_centerline">CAD Centerline (Technical)</option>
           <option value="polygonal_fretwork">Polygonal / Fretwork (Straight + Arcs)</option>
+          <option value="organic_curve">Organic / Botanical Curves</option>
           <option value="contour_logo">Graphic / Illustration Fill</option>
         </select>
       </div>
@@ -224,13 +269,28 @@ _INDEX_HTML = """<!doctype html>
         <div><label>Bridge</label><input id="bridgeInput" type="number" step="0.1" value="1.0" /></div>
         <div><label>Min Ø</label><input id="holeInput" type="number" step="0.1" value="0.8" /></div>
       </div>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500;margin-bottom:0;cursor:pointer;">
+        <input id="autoGridSnapInput" type="checkbox" checked />
+        <span>Auto-Grid Snap (Fretwork)</span>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500;margin-bottom:0;cursor:pointer;">
+        <input id="hollowStrokeDetectionInput" type="checkbox" checked />
+        <span>Hollow / Outlined Text</span>
+      </label>
       <button id="runBtn" class="btn btn-primary" disabled>Reconstruct CAM Vector</button>
       <div id="warnBox" class="warn-box hidden"></div>
     </aside>
     <main>
-      <div class="tabs" role="tablist">
-        <button class="tab-btn active" data-view="side-by-side" type="button">Side-by-Side</button>
-        <button class="tab-btn" data-view="xml" type="button">SVG XML</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-view="side-by-side" type="button">Side-by-Side</button>
+          <button class="tab-btn" data-view="xml" type="button">SVG XML</button>
+        </div>
+        <div id="dualToggle" class="tabs hidden" role="group" aria-label="Dual View Mode">
+          <button class="tab-btn dual-btn active" data-dual="split" type="button">Split View</button>
+          <button class="tab-btn dual-btn" data-dual="centerline" type="button">Centerline</button>
+          <button class="tab-btn dual-btn" data-dual="contour" type="button">Contour</button>
+        </div>
       </div>
       <div class="metrics" id="metricsBar">
         <span>Mode: <strong>—</strong></span>
@@ -240,8 +300,9 @@ _INDEX_HTML = """<!doctype html>
         <span>Hazards: <strong>—</strong></span>
       </div>
       <div id="sideView" class="compare">
-        <div class="pane"><div class="pane-head"><span>Original Raster</span></div><div class="pane-body" id="origPane">Upload an image to begin.</div></div>
-        <div class="pane"><div class="pane-head"><span>CAM SVG (mm)</span><span id="svgMeta"></span></div><div class="pane-body" id="svgPane">No SVG yet.</div></div>
+        <div class="pane" id="origPaneWrap"><div class="pane-head"><span>Original Raster</span></div><div class="pane-body" id="origPane">Upload an image to begin.</div></div>
+        <div class="pane"><div class="pane-head"><span id="svgPaneTitle">CAM SVG (mm)</span><span id="svgMeta"></span></div><div class="pane-body" id="svgPane">No SVG yet.</div></div>
+        <div class="pane hidden" id="svgAltPaneWrap"><div class="pane-head"><span>Contour / Cutout View</span><span id="svgAltMeta"></span></div><div class="pane-body" id="svgAltPane">No SVG yet.</div></div>
       </div>
       <div id="xmlView" class="pane hidden"><div class="pane-head"><span>CAM-Ready SVG XML</span></div><pre id="xmlCode"></pre></div>
     </main>
@@ -254,21 +315,100 @@ _INDEX_HTML = """<!doctype html>
     const kerfInput = document.getElementById("kerfInput");
     const bridgeInput = document.getElementById("bridgeInput");
     const holeInput = document.getElementById("holeInput");
+    const autoGridSnapInput = document.getElementById("autoGridSnapInput");
+    const hollowStrokeDetectionInput = document.getElementById("hollowStrokeDetectionInput");
     const runBtn = document.getElementById("runBtn");
     const downloadBtn = document.getElementById("downloadBtn");
     const downloadDxfBtn = document.getElementById("downloadDxfBtn");
+    const exportViewSelect = document.getElementById("exportViewSelect");
     const warnBox = document.getElementById("warnBox");
+    const dualToggle = document.getElementById("dualToggle");
+    const sideView = document.getElementById("sideView");
+    const origPaneWrap = document.getElementById("origPaneWrap");
+    const svgAltPaneWrap = document.getElementById("svgAltPaneWrap");
     let currentSvg = "";
     let currentFilename = "cnc-part.svg";
+    let lastPayload = null;
+    let activeDual = "split";
+    function filterSvgLayers(svgXml, keepIds) {
+      if (!svgXml) return "";
+      const m = svgXml.match(/<svg\b[^>]*>/i);
+      if (!m) return svgXml;
+      const keep = new Set(keepIds);
+      const groups = [];
+      const re = /<g\b([^>]*)(?:\/>|>([\s\S]*?)<\/g>)/gi;
+      let gm;
+      while ((gm = re.exec(svgXml)) !== null) {
+        const idm = gm[1].match(/\bid\s*=\s*"([^"]*)"/i);
+        if (idm && keep.has(idm[1])) groups.push("  " + gm[0].trim());
+      }
+      return '<?xml version="1.0" encoding="UTF-8"?>\n' + m[0] + "\n" + groups.join("\n") + "\n</svg>\n";
+    }
+    function resolveExportPayload() {
+      if (!lastPayload) return { svg: currentSvg, filename: currentFilename };
+      const stem = currentFilename.replace(/\.svg$/i, "");
+      const view = exportViewSelect.value;
+      const dv = lastPayload.dual_view;
+      const clSvg = (dv && dv.centerline_svg) || lastPayload.centerline_svg || lastPayload.svg;
+      const ctSvg = (dv && dv.contour_svg) || lastPayload.contour_svg || filterSvgLayers(lastPayload.svg, ["outer_perimeter", "outer_profile", "inner_pockets", "holes"]);
+      if (view === "centerline_only") return { svg: clSvg, filename: `${stem}-centerline.svg` };
+      if (view === "contour_only") return { svg: ctSvg, filename: `${stem}-contour.svg` };
+      if (view === "outer_only") return { svg: filterSvgLayers(currentSvg, ["outer_perimeter", "outer_profile"]), filename: `${stem}-outer-perimeter.svg` };
+      if (view === "pockets_only") return { svg: filterSvgLayers(currentSvg, ["inner_pockets", "holes"]), filename: `${stem}-inner-pockets.svg` };
+      if (view === "score_only") return { svg: filterSvgLayers(clSvg, ["centerlines_score", "centerlines", "features"]), filename: `${stem}-score.svg` };
+      return { svg: currentSvg, filename: currentFilename };
+    }
     presetSelect.onchange = () => {
       const m = { laser: [0.2, 1.0, 0.8], plasma: [1.5, 2.5, 3.0], router: [3.175, 3.2, 3.2] }[presetSelect.value];
       kerfInput.value = m[0]; bridgeInput.value = m[1]; holeInput.value = m[2];
     };
-    document.querySelectorAll(".tab-btn").forEach((b) => b.onclick = () => {
-      document.querySelectorAll(".tab-btn").forEach((x) => x.classList.remove("active"));
+    function renderActiveSvg() {
+      if (!lastPayload) return;
+      const dv = lastPayload.dual_view;
+      const hasDual = !!(dv && dv.available && dv.centerline_svg && dv.contour_svg);
+      dualToggle.classList.toggle("hidden", !hasDual);
+      if (hasDual && activeDual === "split") {
+        sideView.style.gridTemplateColumns = "1fr 1fr 1fr";
+        origPaneWrap.classList.remove("hidden");
+        svgAltPaneWrap.classList.remove("hidden");
+        document.getElementById("svgPaneTitle").textContent = "Centerline View (Single Path)";
+        document.getElementById("svgPane").innerHTML = dv.centerline_svg;
+        document.getElementById("svgAltPane").innerHTML = dv.contour_svg;
+        document.getElementById("svgAltMeta").textContent = `${lastPayload.width_mm} x ${lastPayload.height_mm} mm`;
+        currentSvg = dv.default_view === "centerline" ? dv.centerline_svg : dv.contour_svg;
+      } else if (hasDual) {
+        sideView.style.gridTemplateColumns = "1fr 1fr";
+        origPaneWrap.classList.remove("hidden");
+        svgAltPaneWrap.classList.add("hidden");
+        const isCl = activeDual === "centerline";
+        currentSvg = isCl ? dv.centerline_svg : dv.contour_svg;
+        document.getElementById("svgPaneTitle").textContent = isCl ? "Centerline View" : "Contour / Cutout View";
+        document.getElementById("svgPane").innerHTML = currentSvg;
+      } else {
+        sideView.style.gridTemplateColumns = "1fr 1fr";
+        origPaneWrap.classList.remove("hidden");
+        svgAltPaneWrap.classList.add("hidden");
+        document.getElementById("svgPaneTitle").textContent = "CAM SVG (mm)";
+        currentSvg = lastPayload.svg;
+        document.getElementById("svgPane").innerHTML = currentSvg;
+      }
+      document.getElementById("xmlCode").textContent = resolveExportPayload().svg;
+      document.getElementById("svgMeta").textContent = `${lastPayload.width_mm} x ${lastPayload.height_mm} mm`;
+    }
+    exportViewSelect.onchange = () => {
+      if (lastPayload) document.getElementById("xmlCode").textContent = resolveExportPayload().svg;
+    };
+    document.querySelectorAll(".tab-btn[data-view]").forEach((b) => b.onclick = () => {
+      document.querySelectorAll(".tab-btn[data-view]").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
       document.getElementById("sideView").classList.toggle("hidden", b.dataset.view !== "side-by-side");
       document.getElementById("xmlView").classList.toggle("hidden", b.dataset.view !== "xml");
+    });
+    document.querySelectorAll(".dual-btn").forEach((b) => b.onclick = () => {
+      document.querySelectorAll(".dual-btn").forEach((x) => x.classList.remove("active"));
+      b.classList.add("active");
+      activeDual = b.dataset.dual;
+      renderActiveSvg();
     });
     fileInput.onchange = () => {
       const f = fileInput.files && fileInput.files[0];
@@ -287,15 +427,16 @@ _INDEX_HTML = """<!doctype html>
       form.append("kerf_mm", kerfInput.value);
       form.append("min_bridge_mm", bridgeInput.value);
       form.append("min_hole_mm", holeInput.value);
+      form.append("auto_grid_snap", autoGridSnapInput.checked ? "true" : "false");
+      form.append("hollow_stroke_detection", hollowStrokeDetectionInput.checked ? "true" : "false");
       form.append("response_format", "json");
       const res = await fetch("/vectorize", { method: "POST", body: form });
       const data = await res.json();
       if (!res.ok) return;
-      currentSvg = data.svg; currentFilename = data.filename;
-      downloadBtn.disabled = false; downloadDxfBtn.disabled = false;
-      document.getElementById("svgPane").innerHTML = data.svg;
-      document.getElementById("xmlCode").textContent = data.svg;
-      document.getElementById("svgMeta").textContent = `${data.width_mm} x ${data.height_mm} mm`;
+      lastPayload = data;
+      currentFilename = data.filename;
+      downloadBtn.disabled = false; downloadDxfBtn.disabled = false; exportViewSelect.disabled = false;
+      renderActiveSvg();
       const warns = (data.validation && data.validation.warnings) || [];
       warnBox.classList.toggle("hidden", warns.length === 0);
       warnBox.textContent = warns.length ? `${warns.length} CAM hazard(s): ${warns[0].title}` : "";
@@ -305,23 +446,27 @@ _INDEX_HTML = """<!doctype html>
         <span>Outer / Pockets / Score: <strong>${data.outer_count} / ${data.hole_count} / ${data.feature_count}</strong></span>
         <span>L / ◯ / A / C: <strong>${data.line_count} / ${data.circle_count} / ${data.arc_count} / ${data.bezier_count}</strong></span>
         <span>Hazards: <strong>${warns.length}</strong></span>
+        ${data.hollow_text_detected ? '<span>Type: <strong>Hollow / Outlined Text</strong></span>' : ''}
       `;
     }
     runBtn.onclick = runVectorize;
     downloadBtn.onclick = () => {
+      const exp = resolveExportPayload();
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([currentSvg], { type: "image/svg+xml" }));
-      a.download = currentFilename; a.click();
+      a.href = URL.createObjectURL(new Blob([exp.svg], { type: "image/svg+xml" }));
+      a.download = exp.filename; a.click();
     };
     downloadDxfBtn.onclick = async () => {
+      const exp = resolveExportPayload();
+      const dxfName = exp.filename.replace(/\\.svg$/, ".dxf");
       const form = new FormData();
-      form.append("svg", currentSvg);
-      form.append("filename", currentFilename.replace(/\\.svg$/, ".dxf"));
+      form.append("svg", exp.svg);
+      form.append("filename", dxfName);
       const res = await fetch("/export-dxf", { method: "POST", body: form });
       const blob = await res.blob();
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = currentFilename.replace(/\\.svg$/, ".dxf"); a.click();
+      a.download = dxfName; a.click();
     };
   </script>
 </body>
