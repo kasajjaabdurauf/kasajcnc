@@ -447,6 +447,8 @@ export async function buildBrowserMachinistZip(params: {
   contourSvg?: string | null;
   centerlineDxf?: string | null;
   contourDxf?: string | null;
+  gcodeContent?: string | null;
+  jobSheetPdfBytes?: Uint8Array | null;
   pdfBytes: Uint8Array;
   specsPayload: Record<string, unknown>;
   readmeTxt: string;
@@ -496,6 +498,16 @@ export async function buildBrowserMachinistZip(params: {
     zip.file(ctDxfName, contourDxf);
     bundleFiles.push(ctDxfName);
   }
+  if (params.gcodeContent) {
+    const ncName = `${partSlug}-toolpath.nc`;
+    zip.file(ncName, params.gcodeContent);
+    bundleFiles.push(ncName);
+  }
+  if (params.jobSheetPdfBytes) {
+    const jobPdfName = `${partSlug}-shop-job-sheet.pdf`;
+    zip.file(jobPdfName, params.jobSheetPdfBytes);
+    bundleFiles.push(jobPdfName);
+  }
 
   zip.file(pdfName, pdfBytes);
   zip.file(specsName, JSON.stringify(specsPayload, null, 2));
@@ -508,3 +520,148 @@ export async function buildBrowserMachinistZip(params: {
     bundleFiles,
   };
 }
+
+export async function generateShopJobSheetPdf(params: {
+  partTitle: string;
+  drawingNumber: string;
+  materialPresetLabel: string;
+  thicknessMm: number;
+  widthMm: number;
+  heightMm: number;
+  kerfMm: number;
+  feedRateMmMin: number;
+  pierceDelayS: number;
+  leadInType: string;
+  leadInLengthMm: number;
+  postProcessor: string;
+  pierceCount: number;
+  totalCutLengthMm: number;
+  totalRapidLengthMm: number;
+  estimatedTimeS: number;
+  camStatusLabel: string;
+  camChecks: Array<{ severity: string; title: string; detail: string }>;
+  referencePngBytes?: Uint8Array;
+}): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.create();
+  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
+  const fontMonoBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
+  const fontSans = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontSansBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+  // A4 Portrait (595.28 x 841.89 pt)
+  const pageW = 595.28;
+  const pageH = 841.89;
+  const page = pdfDoc.addPage([pageW, pageH]);
+
+  const black = rgb(0.067, 0.094, 0.153);
+  const muted = rgb(0.4, 0.44, 0.5);
+  const border = rgb(0.85, 0.87, 0.9);
+  const cardBg = rgb(0.97, 0.975, 0.985);
+
+  page.drawRectangle({
+    x: 28,
+    y: 28,
+    width: pageW - 56,
+    height: pageH - 56,
+    borderColor: black,
+    borderWidth: 1.2,
+  });
+
+  let y = pageH - 64;
+  page.drawText('VECTORFORGE 2D SHEET CAM — OPERATOR JOB SHEET', {
+    x: 44,
+    y,
+    size: 13,
+    font: fontSansBold,
+    color: black,
+  });
+  y -= 18;
+  page.drawText(
+    asciiSafe(`${params.drawingNumber}  |  ${params.partTitle.toUpperCase()}  |  STATUS: ${params.camStatusLabel}`),
+    { x: 44, y, size: 9, font: fontMonoBold, color: black },
+  );
+
+  y -= 24;
+  page.drawRectangle({
+    x: 44,
+    y: y - 134,
+    width: pageW - 88,
+    height: 138,
+    color: cardBg,
+    borderColor: border,
+    borderWidth: 1,
+  });
+
+  const rows = [
+    ['MATERIAL & MACHINE', params.materialPresetLabel],
+    ['PART ENVELOPE', `${params.widthMm.toFixed(1)} x ${params.heightMm.toFixed(1)} x ${params.thicknessMm.toFixed(2)} mm`],
+    ['KERF COMPENSATION', `${params.kerfMm.toFixed(3)} mm (Outer +kerf/2, Inner -kerf/2)`],
+    ['FEED / PIERCE DELAY', `${params.feedRateMmMin.toFixed(0)} mm/min  |  ${params.pierceDelayS.toFixed(2)} s pierce`],
+    ['LEAD-IN / POST', `${params.leadInType.toUpperCase()} ${params.leadInLengthMm.toFixed(2)} mm  |  ${params.postProcessor.toUpperCase()}`],
+    ['TOOLPATH TOTALS', `${params.pierceCount} Pierces  |  Cut ${params.totalCutLengthMm.toFixed(1)} mm  |  Rapid ${params.totalRapidLengthMm.toFixed(1)} mm`],
+    ['EST. MACHINE TIME', `${params.estimatedTimeS.toFixed(1)} sec`],
+  ];
+
+  let ry = y - 16;
+  for (const [k, v] of rows) {
+    page.drawText(asciiSafe(k), { x: 56, y: ry, size: 8, font: fontMonoBold, color: muted });
+    page.drawText(asciiSafe(v).slice(0, 62), { x: 196, y: ry, size: 8.5, font: fontMono, color: black });
+    ry -= 17;
+  }
+
+  y -= 158;
+  page.drawText('PRE-FLIGHT CAM CHECKS & WARNINGS:', {
+    x: 44,
+    y,
+    size: 10,
+    font: fontSansBold,
+    color: black,
+  });
+  y -= 16;
+  for (const chk of params.camChecks.slice(0, 12)) {
+    const tag = `[${chk.severity.toUpperCase()}]`;
+    page.drawText(asciiSafe(`${tag} ${chk.title}: ${chk.detail}`).slice(0, 86), {
+      x: 48,
+      y,
+      size: 8.2,
+      font: fontMono,
+      color: black,
+    });
+    y -= 13;
+  }
+
+  if (params.referencePngBytes && params.referencePngBytes.length > 0 && y > 180) {
+    try {
+      let refImg;
+      try {
+        refImg = await pdfDoc.embedPng(params.referencePngBytes);
+      } catch {
+        refImg = await pdfDoc.embedJpg(params.referencePngBytes);
+      }
+      const maxW = pageW - 96;
+      const maxH = Math.max(120, y - 64);
+      const scale = Math.min(maxW / refImg.width, maxH / refImg.height);
+      const dw = refImg.width * scale;
+      const dh = refImg.height * scale;
+      page.drawImage(refImg, {
+        x: (pageW - dw) * 0.5,
+        y: 44 + (maxH - dh) * 0.5,
+        width: dw,
+        height: dh,
+      });
+    } catch {
+      // ignore image embed error
+    }
+  }
+
+  page.drawText('Generated by VectorForge 2D Sheet CAM — Verify 1:1 mm scale & stock clamping before Cycle Start.', {
+    x: 44,
+    y: 36,
+    size: 7.5,
+    font: fontSans,
+    color: muted,
+  });
+
+  return pdfDoc.save();
+}
+

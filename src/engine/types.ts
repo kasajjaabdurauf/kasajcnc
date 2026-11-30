@@ -86,6 +86,7 @@ export const CNC_PRESETS: Record<Exclude<CncPresetId, 'custom'>, CncPresetSpec> 
 };
 
 export type DualViewMode = 'split' | 'centerline' | 'contour';
+export type ContourFilterMode = 'all' | 'outer_only' | 'inner_only';
 
 export interface DualViewPayload {
   available: boolean;
@@ -131,6 +132,12 @@ export interface VectorizeOptions {
   minHoleMm?: number;
   /** Detect hollow/double-walled typography and collapse double walls in Centerline View (default true). */
   hollowStrokeDetection?: boolean;
+  /** Skip Contour View generation when input is purely centerline/score geometry. */
+  skipContourView?: boolean;
+  /** Optional inner/outer contour stripping filter ('all' | 'outer_only' | 'inner_only'). */
+  contourFilter?: ContourFilterMode;
+  /** Optional guarded similarity-clustering pass for rotated/translated repeated motifs. */
+  normalizeRepeatedShapes?: boolean;
   /** Internal recursion guard when generating synchronized Dual-View SVGs. */
   _skipDualView?: boolean;
 }

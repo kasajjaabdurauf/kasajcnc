@@ -36,7 +36,7 @@ function readXmlAttr(attrs: string, name: string): string | null {
 export function hasSvgGeometryInLayers(svgXml: string | null | undefined, layerIds: string[]): boolean {
   if (!svgXml) return false;
   const keepSet = new Set(layerIds);
-  const groupRe = /<g\b([^>]*)(?:\/>|>([\s\S]*?)<\/g>)/gi;
+  const groupRe = /<g\b([^>]*?)(?:\s*\/>|>([\s\S]*?)<\/g>)/gi;
   let match: RegExpExecArray | null;
   while ((match = groupRe.exec(svgXml)) !== null) {
     const gid = readXmlAttr(match[1], 'id');
@@ -59,7 +59,7 @@ export function filterCncSvgLayers(svgXml: string, keepLayerIds: string[]): stri
 
   const keepSet = new Set(keepLayerIds);
   const keptGroups: string[] = [];
-  const groupRe = /<g\b([^>]*)(?:\/>|>([\s\S]*?)<\/g>)/gi;
+  const groupRe = /<g\b([^>]*?)(?:\s*\/>|>([\s\S]*?)<\/g>)/gi;
   let match: RegExpExecArray | null;
   while ((match = groupRe.exec(svgXml)) !== null) {
     const gid = readXmlAttr(match[1], 'id');
@@ -119,10 +119,15 @@ export function getAvailableExportViews(
     hasSvgGeometryInLayers(result.centerlineSvg, SCORE_LAYER_IDS) ||
     hasSvgGeometryInLayers(result.svg, SCORE_LAYER_IDS);
 
+  const hasContour =
+    Boolean(result.dualView?.available) ||
+    Boolean(result.contourSvg) ||
+    result.resolvedMode !== 'cad_centerline';
+
   return [
     { id: 'active', label: activeLabel, available: true },
     { id: 'centerline_only', label: 'Centerline View Only', available: true },
-    { id: 'contour_only', label: 'Contour View Only', available: true },
+    { id: 'contour_only', label: 'Contour View Only', available: hasContour },
     { id: 'outer_only', label: 'Outer Perimeter Only', available: hasOuter },
     { id: 'pockets_only', label: 'Inner Pockets Only', available: hasPockets },
     { id: 'score_only', label: 'Score / Etch Only', available: hasScore },

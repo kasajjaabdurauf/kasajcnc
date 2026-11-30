@@ -1,3 +1,4 @@
+import { planSheetCamToolpath, SheetCamPlan } from '../engine/camToolpath';
 import { exportCncSvgToDxf } from '../engine/dxfExporter';
 import {
   buildExportFilename,
@@ -10,6 +11,7 @@ import {
   buildBrowserMachinistReadme,
   buildBrowserMachinistZip,
   generateBrowserMachinistPdf,
+  generateShopJobSheetPdf,
 } from './browserBundleBuilder';
 
 export interface VectorForgePackSpecs {
@@ -268,6 +270,43 @@ export async function generateVectorForgePdfBytes(params: {
   };
 }
 
+export async function generateVectorForgeJobSheetPdfBytes(params: {
+  sourceName: string;
+  result: CncVectorResult;
+  specs: VectorForgePackSpecs;
+  camPlan: SheetCamPlan;
+  referencePngBytes?: Uint8Array;
+}): Promise<{ pdfBytes: Uint8Array; filename: string; packData: VectorForgePackData }> {
+  const { sourceName, result, specs, camPlan, referencePngBytes } = params;
+  const packData = buildVectorForgePackData({ sourceName, result, specs });
+  const pdfBytes = await generateShopJobSheetPdf({
+    partTitle: packData.titleBlock.title,
+    drawingNumber: packData.titleBlock.drawing_number,
+    materialPresetLabel: camPlan.preset.presetLabel,
+    thicknessMm: camPlan.preset.thicknessMm,
+    widthMm: result.widthMm,
+    heightMm: result.heightMm,
+    kerfMm: camPlan.kerfMm,
+    feedRateMmMin: camPlan.feedRateMmMin,
+    pierceDelayS: camPlan.pierceDelayS,
+    leadInType: camPlan.leadInType,
+    leadInLengthMm: camPlan.leadInLengthMm,
+    postProcessor: camPlan.postProcessor,
+    pierceCount: camPlan.pierceCount,
+    totalCutLengthMm: camPlan.totalCutLengthMm,
+    totalRapidLengthMm: camPlan.totalRapidLengthMm,
+    estimatedTimeS: camPlan.estimatedTimeS,
+    camStatusLabel: camPlan.statusLabel,
+    camChecks: camPlan.checks,
+    referencePngBytes,
+  });
+  return {
+    pdfBytes,
+    filename: `${packData.partSlug}-${Math.round(result.widthMm)}mm-job-sheet.pdf`,
+    packData,
+  };
+}
+
 export async function generateVectorForgeFullPack(params: {
   sourceName: string;
   result: CncVectorResult;
@@ -275,6 +314,7 @@ export async function generateVectorForgeFullPack(params: {
   referencePngBytes: Uint8Array;
   exportView: ExportViewId;
   dualViewMode: DualViewMode;
+  camPlan?: SheetCamPlan;
 }): Promise<{
   zipBlob: Blob;
   zipFilename: string;
@@ -299,6 +339,21 @@ export async function generateVectorForgeFullPack(params: {
   const centerlineDxf = centerlineSvg ? exportCncSvgToDxf(centerlineSvg) : null;
   const contourDxf = contourSvg ? exportCncSvgToDxf(contourSvg) : null;
 
+  const effectiveCamPlan =
+    params.camPlan ??
+    planSheetCamToolpath(svgContent, {
+      thicknessMm: specs.thicknessMm,
+      kerfMm: specs.kerfMm,
+    });
+
+  const { pdfBytes: jobSheetPdfBytes } = await generateVectorForgeJobSheetPdfBytes({
+    sourceName,
+    result,
+    specs,
+    camPlan: effectiveCamPlan,
+    referencePngBytes,
+  });
+
   const { zipBlob, bundleFiles } = await buildBrowserMachinistZip({
     partSlug: packData.partSlug,
     svgContent,
@@ -307,8 +362,25 @@ export async function generateVectorForgeFullPack(params: {
     contourSvg,
     centerlineDxf,
     contourDxf,
+    gcodeContent: effectiveCamPlan.gcode,
+    jobSheetPdfBytes,
     pdfBytes,
-    specsPayload: packData.specsPayload,
+    specsPayload: {
+      ...packData.specsPayload,
+      cam_toolpath: {
+        preset: effectiveCamPlan.preset.presetLabel,
+        post_processor: effectiveCamPlan.postProcessor,
+        kerf_mm: effectiveCamPlan.kerfMm,
+        feed_rate_mm_min: effectiveCamPlan.feedRateMmMin,
+        pierce_delay_s: effectiveCamPlan.pierceDelayS,
+        pierce_count: effectiveCamPlan.pierceCount,
+        total_cut_length_mm: effectiveCamPlan.totalCutLengthMm,
+        total_rapid_length_mm: effectiveCamPlan.totalRapidLengthMm,
+        estimated_time_s: effectiveCamPlan.estimatedTimeS,
+        status: effectiveCamPlan.statusLabel,
+        checks: effectiveCamPlan.checks,
+      },
+    },
     readmeTxt: packData.readmeTxt,
   });
 
@@ -320,3 +392,4 @@ export async function generateVectorForgeFullPack(params: {
     packData,
   };
 }
+

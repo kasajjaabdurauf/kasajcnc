@@ -2,13 +2,15 @@ import {
   Archive,
   ChevronDown,
   ChevronUp,
+  Code2,
+  Cpu,
   Download,
-  FileCode,
   FileSpreadsheet,
   FileText,
   Layers,
   Loader2,
   Moon,
+  PlayCircle,
   ScrollText,
   ShieldAlert,
   SlidersHorizontal,
@@ -19,7 +21,8 @@ import {
 } from 'lucide-react';
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { triggerBlobDownload, triggerTextDownload } from '../api';
-import { exportCncSvgToDxf } from '../engine/dxfExporter';
+import { planSheetCamToolpath } from '../engine/camToolpath';
+import { DxfVersion, exportCncSvgToDxf } from '../engine/dxfExporter';
 import {
   buildExportFilename,
   ExportViewId,
@@ -28,9 +31,22 @@ import {
 } from '../engine/exportViews';
 import { rasterBufferToDataUrl, SAMPLE_FIXTURES } from '../engine/samples';
 import {
-  CNC_PRESETS,
-  CncPresetId,
+  DEFAULT_MACHINE_ID,
+  DEFAULT_SHEET_MATERIAL_ID,
+  DEFAULT_SHEET_THICKNESS_MM,
+  LeadInType,
+  MACHINE_PROFILES,
+  MachineProfileId,
+  POST_PROCESSOR_OPTIONS,
+  PostProcessorId,
+  resolveSheetCamPreset,
+  SHEET_MATERIALS,
+  SheetMaterialId,
+} from '../engine/sheetMaterials';
+import { extractAnchorNodesFromPathD } from '../engine/svgPostprocess';
+import {
   CncVectorResult,
+  ContourFilterMode,
   DualViewMode,
   EngineMode,
   RasterBuffer,
@@ -40,25 +56,18 @@ import { vectorizeCncRaster } from '../engine/vectorizer';
 import {
   buildVectorForgePackData,
   generateVectorForgeFullPack,
+  generateVectorForgeJobSheetPdfBytes,
   generateVectorForgePdfBytes,
   VectorForgePackSpecs,
 } from '../standalone/vectorForgePackBuilder';
-
-const STANDARD_MATERIALS = [
-  '6061-T6 Aluminum',
-  '5052-H32 Aluminum',
-  '304 Stainless Steel',
-  '1018 Mild Steel',
-  '360 Brass',
-  'Delrin / Acetal (POM)',
-];
+import { ToolpathSimView } from './ToolpathSimView';
 
 const STANDARD_FINISHES = [
+  'As Cut / Mill Scale',
+  '2B / Brushed Stainless',
   'As Machined / Deburred',
-  'Clear Anodized Type II',
-  'Black Anodized',
-  'Bead Blasted',
   'Powder Coated Matte Black',
+  'Flame-Polished Laser Edge',
 ];
 
 interface VectorForgeWorkbenchProps {
@@ -67,58 +76,29 @@ interface VectorForgeWorkbenchProps {
   onExitToTechDraw: () => void;
 }
 
-function extractAnchorNodes(svgXml: string): Array<{ x: number; y: number }> {
+function extractOverlayAnchorNodes(svgXml: string): Array<{ x: number; y: number }> {
   const nodes: Array<{ x: number; y: number }> = [];
   const dMatches = svgXml.matchAll(/\bd="([^"]+)"/g);
   for (const m of dMatches) {
-    const tokens = m[1].match(/[MLHVCSQTAZmlhvcsqtaz]|-?\d+(?:\.\d+)?/g);
-    if (!tokens) continue;
-    let i = 0;
-    let cmd = 'M';
-    let cx = 0;
-    let cy = 0;
-    const pushNode = (x: number, y: number) => {
-      if (nodes.length < 600 && Number.isFinite(x) && Number.isFinite(y)) {
-        nodes.push({ x, y });
-      }
-    };
-    while (i < tokens.length) {
-      const t = tokens[i];
-      if (/^[A-Za-z]$/.test(t)) {
-        cmd = t;
-        i++;
-        continue;
-      }
-      if (cmd === 'M' || cmd === 'L' || cmd === 'T') {
-        cx = Number(tokens[i++]);
-        cy = Number(tokens[i++]);
-        pushNode(cx, cy);
-        if (cmd === 'M') cmd = 'L';
-      } else if (cmd === 'H') {
-        cx = Number(tokens[i++]);
-        pushNode(cx, cy);
-      } else if (cmd === 'V') {
-        cy = Number(tokens[i++]);
-        pushNode(cx, cy);
-      } else if (cmd === 'C') {
-        i += 4;
-        cx = Number(tokens[i++]);
-        cy = Number(tokens[i++]);
-        pushNode(cx, cy);
-      } else if (cmd === 'S' || cmd === 'Q') {
-        i += 2;
-        cx = Number(tokens[i++]);
-        cy = Number(tokens[i++]);
-        pushNode(cx, cy);
-      } else if (cmd === 'A') {
-        i += 5;
-        cx = Number(tokens[i++]);
-        cy = Number(tokens[i++]);
-        pushNode(cx, cy);
-      } else {
-        i++;
-      }
+    const pts = extractAnchorNodesFromPathD(m[1], 0.04);
+    for (const pt of pts) {
+      if (nodes.length >= 1200) return nodes;
+      nodes.push(pt);
     }
+  }
+  const circleCenters: Array<{ x: number; y: number }> = [];
+  const circleMatches = svgXml.matchAll(/<circle\b[^>]*>/gi);
+  for (const cm of circleMatches) {
+    const tag = cm[0];
+    const cxM = tag.match(/\bcx="([^"]+)"/i);
+    const cyM = tag.match(/\bcy="([^"]+)"/i);
+    if (!cxM || !cyM) continue;
+    const x = parseFloat(cxM[1]);
+    const y = parseFloat(cyM[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    if (circleCenters.some((c) => Math.hypot(c.x - x, c.y - y) < 0.04)) continue;
+    circleCenters.push({ x, y });
+    if (nodes.length < 1200) nodes.push({ x, y });
   }
   return nodes;
 }
@@ -138,7 +118,7 @@ async function fileToRasterBuffer(file: File): Promise<{ raster: RasterBuffer; p
     el.src = dataUrl;
   });
 
-  const maxDim = 1280;
+  const maxDim = 2000;
   const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
   const w = Math.max(24, Math.round(img.width * scale));
   const h = Math.max(24, Math.round(img.height * scale));
@@ -195,22 +175,52 @@ export function VectorForgeWorkbench({
     rasterBufferToDataUrl(SAMPLE_FIXTURES[0].buildBuffer()),
   );
 
-  // Engine parameters (pure VectorForge controls)
+  // Zero-guesswork Material + Thickness + Machine Preset (Default: 2.0mm Mild Steel — Fiber Laser)
+  const initialCamPreset = useMemo(
+    () =>
+      resolveSheetCamPreset(
+        DEFAULT_SHEET_MATERIAL_ID,
+        DEFAULT_SHEET_THICKNESS_MM,
+        DEFAULT_MACHINE_ID,
+      ),
+    [],
+  );
+
+  const [materialId, setMaterialId] = useState<SheetMaterialId>(DEFAULT_SHEET_MATERIAL_ID);
+  const [thicknessMm, setThicknessMm] = useState<number>(DEFAULT_SHEET_THICKNESS_MM);
+  const [machineId, setMachineId] = useState<MachineProfileId>(DEFAULT_MACHINE_ID);
+
+  // Vectorizer & CAM parameters (auto-populated from Material+Thickness+Machine, editable in Advanced CAM Tuning)
   const [mode, setMode] = useState<EngineMode>('auto');
   const [targetWidthMm, setTargetWidthMm] = useState<number>(120);
-  const [preset, setPreset] = useState<CncPresetId>('laser');
-  const [kerfMm, setKerfMm] = useState<number>(0.2);
-  const [minBridgeMm, setMinBridgeMm] = useState<number>(1.0);
-  const [minHoleMm, setMinHoleMm] = useState<number>(0.8);
+  const [kerfMm, setKerfMm] = useState<number>(initialCamPreset.kerfMm);
+  const [feedRateMmMin, setFeedRateMmMin] = useState<number>(initialCamPreset.feedRateMmMin);
+  const [pierceDelayS, setPierceDelayS] = useState<number>(initialCamPreset.pierceDelayS);
+  const [leadInType, setLeadInType] = useState<LeadInType>(initialCamPreset.leadInType);
+  const [leadInLengthMm, setLeadInLengthMm] = useState<number>(initialCamPreset.leadInLengthMm);
+  const [postProcessor, setPostProcessor] = useState<PostProcessorId>(initialCamPreset.postProcessor);
+  const [minBridgeMm, setMinBridgeMm] = useState<number>(initialCamPreset.minBridgeMm);
+  const [minHoleMm, setMinHoleMm] = useState<number>(initialCamPreset.minHoleMm);
+  const [tabsEnabled, setTabsEnabled] = useState<boolean>(false);
+  const [tabWidthMm, setTabWidthMm] = useState<number>(1.0);
+  const [dxfVersion, setDxfVersion] = useState<DxfVersion>('R14');
+  const [sheetWidthMm, setSheetWidthMm] = useState<number>(1250);
+  const [sheetHeightMm, setSheetHeightMm] = useState<number>(2500);
+
   const [angleSnap, setAngleSnap] = useState<boolean>(true);
   const [snapHoleDiameters, setSnapHoleDiameters] = useState<boolean>(true);
   const [autoGridSnap, setAutoGridSnap] = useState<boolean>(true);
   const [hollowStrokeDetection, setHollowStrokeDetection] = useState<boolean>(true);
+  const [contourFilter, setContourFilter] = useState<ContourFilterMode>('all');
+  const [skipContourView, setSkipContourView] = useState<boolean>(false);
+  const [normalizeRepeatedShapes, setNormalizeRepeatedShapes] = useState<boolean>(false);
   const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>('none');
 
-  // Inspection & export UI state
+  // Inspection & export UI state (Advanced drawer closed by default)
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
-  const [inspectTab, setInspectTab] = useState<'side_by_side' | 'overlay'>('side_by_side');
+  const [inspectTab, setInspectTab] = useState<'side_by_side' | 'overlay' | 'toolpath_sim' | 'svg_xml'>(
+    'side_by_side',
+  );
   const [dualViewMode, setDualViewMode] = useState<DualViewMode>('centerline');
   const [overlayOpacity, setOverlayOpacity] = useState<number>(0.85);
   const [showOuter, setShowOuter] = useState<boolean>(true);
@@ -222,15 +232,40 @@ export function VectorForgeWorkbench({
   const [exportView, setExportView] = useState<ExportViewId>('active');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Machinist Pack & PDF Metadata (uses uploaded image directly as reference everywhere)
+  // Pack & Job Sheet Metadata
   const [packTitle, setPackTitle] = useState<string>('');
   const [drawingNumber, setDrawingNumber] = useState<string>('VF-0001');
-  const [material, setMaterial] = useState<string>('6061-T6 Aluminum');
-  const [thicknessMm, setThicknessMm] = useState<number>(6.0);
-  const [finish, setFinish] = useState<string>('As Machined / Deburred');
+  const [finish, setFinish] = useState<string>(initialCamPreset.finish);
   const [tolerances, setTolerances] = useState<string>('ISO 2768-mK (±0.10 mm)');
   const [customNotes, setCustomNotes] = useState<string>('');
-  const [packingStatus, setPackingStatus] = useState<'idle' | 'pdf' | 'zip'>('idle');
+  const [packingStatus, setPackingStatus] = useState<'idle' | 'pdf' | 'job' | 'zip'>('idle');
+
+  const applyMaterialMachinePreset = useCallback(
+    (nextMat: SheetMaterialId, nextThk: number, nextMach?: MachineProfileId) => {
+      const matSpec = SHEET_MATERIALS[nextMat];
+      const validThk = matSpec.thicknessesMm.includes(nextThk)
+        ? nextThk
+        : matSpec.thicknessesMm.includes(2.0)
+          ? 2.0
+          : matSpec.thicknessesMm[0];
+      const resolvedMach = nextMach ?? matSpec.recommendedMachine;
+      const cfg = resolveSheetCamPreset(nextMat, validThk, resolvedMach);
+
+      setMaterialId(cfg.materialId);
+      setThicknessMm(cfg.thicknessMm);
+      setMachineId(cfg.machineId);
+      setKerfMm(cfg.kerfMm);
+      setFeedRateMmMin(cfg.feedRateMmMin);
+      setPierceDelayS(cfg.pierceDelayS);
+      setLeadInType(cfg.leadInType);
+      setLeadInLengthMm(cfg.leadInLengthMm);
+      setPostProcessor(cfg.postProcessor);
+      setMinBridgeMm(cfg.minBridgeMm);
+      setMinHoleMm(cfg.minHoleMm);
+      setFinish(cfg.finish);
+    },
+    [],
+  );
 
   const runVectorize = useCallback((): CncVectorResult | null => {
     try {
@@ -240,6 +275,9 @@ export function VectorForgeWorkbench({
         snapHoleDiameters,
         autoGridSnap,
         hollowStrokeDetection,
+        contourFilter,
+        skipContourView,
+        normalizeRepeatedShapes,
         symmetryMode,
         kerfMm,
         minBridgeMm,
@@ -257,6 +295,9 @@ export function VectorForgeWorkbench({
     snapHoleDiameters,
     autoGridSnap,
     hollowStrokeDetection,
+    contourFilter,
+    skipContourView,
+    normalizeRepeatedShapes,
     symmetryMode,
     kerfMm,
     minBridgeMm,
@@ -269,7 +310,71 @@ export function VectorForgeWorkbench({
     if (result?.dualView?.available) {
       setDualViewMode(result.dualView.defaultView);
     }
-  }, [result?.resolvedMode, sourceName]);
+  }, [result?.resolvedMode, sourceName, skipContourView]);
+
+  const exportOptions = useMemo(
+    () => getAvailableExportViews(result, dualViewMode),
+    [result, dualViewMode],
+  );
+
+  useEffect(() => {
+    const activeOpt = exportOptions.find((opt) => opt.id === exportView);
+    if (activeOpt && !activeOpt.available) {
+      setExportView('active');
+    }
+  }, [exportOptions, exportView]);
+
+  const activeSvg = useMemo(() => {
+    if (!result) return '';
+    if (result.dualView?.available) {
+      if (dualViewMode === 'centerline') return result.dualView.centerlineSvg;
+      if (dualViewMode === 'contour') return result.dualView.contourSvg;
+    }
+    return result.svg;
+  }, [result, dualViewMode]);
+
+  const resolvedExport = useMemo(() => {
+    if (!result) return null;
+    return resolveExportViewPayload({
+      exportView,
+      dualViewMode,
+      result,
+    });
+  }, [exportView, dualViewMode, result]);
+
+  const camPlan = useMemo(() => {
+    if (!resolvedExport) return null;
+    return planSheetCamToolpath(resolvedExport.svg, {
+      materialId,
+      thicknessMm,
+      machineId,
+      kerfMm,
+      feedRateMmMin,
+      pierceDelayS,
+      leadInType,
+      leadInLengthMm,
+      postProcessor,
+      tabsEnabled,
+      tabWidthMm,
+      sheetWidthMm,
+      sheetHeightMm,
+    });
+  }, [
+    resolvedExport,
+    materialId,
+    thicknessMm,
+    machineId,
+    kerfMm,
+    feedRateMmMin,
+    pierceDelayS,
+    leadInType,
+    leadInLengthMm,
+    postProcessor,
+    tabsEnabled,
+    tabWidthMm,
+    sheetWidthMm,
+    sheetHeightMm,
+  ]);
 
   const handleSampleChange = (id: string) => {
     const sample = SAMPLE_FIXTURES.find((s) => s.id === id);
@@ -298,30 +403,18 @@ export function VectorForgeWorkbench({
     }
   };
 
-  const handleSelectPreset = (next: CncPresetId) => {
-    setPreset(next);
-    if (next !== 'custom') {
-      const spec = CNC_PRESETS[next];
-      setKerfMm(spec.kerfMm);
-      setMinBridgeMm(spec.minBridgeMm);
-      setMinHoleMm(spec.minHoleMm);
-    }
-  };
-
-  const exportOptions = useMemo(
-    () => getAvailableExportViews(result, dualViewMode),
-    [result, dualViewMode],
-  );
+  const legacyPresetId =
+    machineId === 'cnc_plasma' ? 'plasma' : machineId === 'waterjet' ? 'custom' : 'laser';
 
   const currentPackSpecs = useMemo<VectorForgePackSpecs>(
     () => ({
       partTitle: packTitle.trim() || sourceName,
       drawingNumber,
-      material,
+      material: SHEET_MATERIALS[materialId].name,
       thicknessMm,
       finish,
       tolerances,
-      preset,
+      preset: legacyPresetId,
       kerfMm,
       minBridgeMm,
       minHoleMm,
@@ -331,11 +424,11 @@ export function VectorForgeWorkbench({
       packTitle,
       sourceName,
       drawingNumber,
-      material,
+      materialId,
       thicknessMm,
       finish,
       tolerances,
-      preset,
+      legacyPresetId,
       kerfMm,
       minBridgeMm,
       minHoleMm,
@@ -343,23 +436,20 @@ export function VectorForgeWorkbench({
     ],
   );
 
-  const handleDownload = (ext: 'svg' | 'dxf') => {
-    if (!result) return;
-    const payload = resolveExportViewPayload({
-      exportView,
-      dualViewMode,
-      result,
-    });
-    const filename = buildExportFilename(
-      packTitle.trim() || sourceName,
-      result.widthMm,
-      payload.suffix,
-      ext,
-    );
+  const handleDownload = (ext: 'svg' | 'dxf' | 'nc') => {
+    if (!result || !resolvedExport) return;
+    const baseTitle = packTitle.trim() || sourceName;
+    if (ext === 'nc') {
+      if (!camPlan) return;
+      const ncName = `${baseTitle}-${Math.round(result.widthMm)}mm-${machineId}.nc`;
+      triggerTextDownload(camPlan.gcode, ncName, 'text/plain');
+      return;
+    }
+    const filename = buildExportFilename(baseTitle, result.widthMm, resolvedExport.suffix, ext);
     if (ext === 'svg') {
-      triggerTextDownload(payload.svg, filename, 'image/svg+xml');
+      triggerTextDownload(resolvedExport.svg, filename, 'image/svg+xml');
     } else {
-      const dxf = exportCncSvgToDxf(payload.svg);
+      const dxf = exportCncSvgToDxf(resolvedExport.svg, dxfVersion);
       triggerTextDownload(dxf, filename, 'application/dxf');
     }
   };
@@ -376,6 +466,30 @@ export function VectorForgeWorkbench({
       `${packData.partSlug}-${Math.round(result.widthMm)}mm-machinist-summary.txt`,
       'text/plain',
     );
+  };
+
+  const handleDownloadJobSheetPdf = async () => {
+    if (!result || !camPlan || packingStatus !== 'idle') return;
+    setPackingStatus('job');
+    setErrorMsg(null);
+    try {
+      const refBytes = await imageDataUrlToPngBytes(sourcePreviewUrl);
+      const { pdfBytes, filename } = await generateVectorForgeJobSheetPdfBytes({
+        sourceName,
+        result,
+        specs: currentPackSpecs,
+        camPlan,
+        referencePngBytes: refBytes,
+      });
+      triggerBlobDownload(
+        new Blob([pdfBytes.buffer as ArrayBuffer], { type: 'application/pdf' }),
+        filename,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Job Sheet PDF generation failed.');
+    } finally {
+      setPackingStatus('idle');
+    }
   };
 
   const handleDownloadPdf = async () => {
@@ -414,6 +528,7 @@ export function VectorForgeWorkbench({
         referencePngBytes: refBytes,
         exportView,
         dualViewMode,
+        camPlan: camPlan ?? undefined,
       });
       triggerBlobDownload(zipBlob, zipFilename);
     } catch (err) {
@@ -423,18 +538,9 @@ export function VectorForgeWorkbench({
     }
   };
 
-  const activeSvg = useMemo(() => {
-    if (!result) return '';
-    if (result.dualView?.available) {
-      if (dualViewMode === 'centerline') return result.dualView.centerlineSvg;
-      if (dualViewMode === 'contour') return result.dualView.contourSvg;
-    }
-    return result.svg;
-  }, [result, dualViewMode]);
-
   const anchorNodes = useMemo(() => {
     if (!showNodes || !activeSvg) return [];
-    return extractAnchorNodes(activeSvg);
+    return extractOverlayAnchorNodes(activeSvg);
   }, [showNodes, activeSvg]);
 
   const layerToggleClasses = [
@@ -444,6 +550,8 @@ export function VectorForgeWorkbench({
   ]
     .filter(Boolean)
     .join(' ');
+
+  const currentMaterialSpec = SHEET_MATERIALS[materialId];
 
   return (
     <div
@@ -458,34 +566,31 @@ export function VectorForgeWorkbench({
         onChange={handleFileChange}
       />
 
-      {/* Compact Top Workbench Bar */}
-      <header className="min-h-14 px-3 py-2 bg-[#FFFFFF] dark:bg-[#121824] border-b border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 shrink-0">
+      {/* Minimal Top Workbench Bar */}
+      <header className="min-h-12 px-3 py-1.5 bg-[#FFFFFF] dark:bg-[#121824] border-b border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap xl:flex-nowrap items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex items-center gap-1.5">
             <span className="font-semibold text-[13.5px] tracking-tight">VectorForge</span>
-            <span className="hidden 2xl:inline-flex font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#F3F4F6] dark:bg-[#1B2230] text-[#4B5563] dark:text-[#9CA3AF] border border-[#E5E7EB] dark:border-[#2A3342]">
-              DIRECT CAD
-            </span>
           </div>
 
           <button
             type="button"
             onClick={onExitToTechDraw}
             data-testid="toggle-to-techdraw"
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-full bg-transparent border border-[#E5E7EB] dark:border-[#2A3342] text-[11px] font-medium text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-[#F7F7F8] dark:hover:bg-[#1B2230] cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-transparent border border-[#E5E7EB] dark:border-[#2A3342] text-[11px] font-medium text-[#6B7280] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-[#F3F4F6] hover:bg-[#F7F7F8] dark:hover:bg-[#1B2230] cursor-pointer whitespace-nowrap"
             title="Open shelved TechDraw CNC workspace"
           >
             <span>TechDraw</span>
           </button>
         </div>
 
-        {/* Center Compact Sample Selector + Upload + Mode + Width + CNC & Pack Specs */}
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Center: Source + Material/Thickness/Machine Preset + Width + Advanced Drawer Toggle */}
+        <div className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 min-w-0">
           <select
             aria-label="VectorForge sample fixture"
             value={selectedSampleId}
             onChange={(e) => handleSampleChange(e.target.value)}
-            className="h-8 max-w-[168px] px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[12px] text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer truncate"
+            className="h-7 max-w-[128px] px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px] text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer truncate"
           >
             <option value="" disabled>
               {selectedSampleId ? 'Select sample...' : `Uploaded: ${sourceName}`}
@@ -500,26 +605,66 @@ export function VectorForgeWorkbench({
           <button
             type="button"
             onClick={() => uploadRef.current?.click()}
-            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] text-[12px] font-medium hover:opacity-90 cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] text-[11.5px] font-medium hover:opacity-90 cursor-pointer whitespace-nowrap"
           >
-            <Upload className="w-3.5 h-3.5" />
+            <Upload className="w-3 h-3" />
             <span>Upload</span>
           </button>
 
-          <select
-            aria-label="VectorForge tracing mode"
-            value={mode}
-            onChange={(e) => setMode(e.target.value as EngineMode)}
-            className="h-8 max-w-[155px] px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11.5px] text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer"
-          >
-            <option value="auto">Mode: Auto</option>
-            <option value="cad_centerline">Mode: CAD Centerline</option>
-            <option value="polygonal_fretwork">Mode: Polygonal Fretwork</option>
-            <option value="organic_curve">Mode: Organic Curve</option>
-            <option value="contour_logo">Mode: Contour / Fill</option>
-          </select>
+          {/* One-Click Material + Thickness + Machine Presets */}
+          <div className="inline-flex items-center rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] h-7 overflow-hidden">
+            <select
+              aria-label="Sheet material"
+              data-testid="vf-material-select"
+              value={materialId}
+              onChange={(e) =>
+                applyMaterialMachinePreset(e.target.value as SheetMaterialId, thicknessMm)
+              }
+              className="h-full max-w-[132px] px-1.5 bg-transparent text-[11.5px] font-medium text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer border-r border-[#E5E7EB] dark:border-[#2A3342] truncate"
+            >
+              {Object.values(SHEET_MATERIALS).map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Sheet thickness"
+              data-testid="vf-thickness-select"
+              value={thicknessMm}
+              onChange={(e) =>
+                applyMaterialMachinePreset(materialId, parseFloat(e.target.value), machineId)
+              }
+              className="h-full px-1.5 bg-transparent font-mono text-[11px] font-semibold text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer border-r border-[#E5E7EB] dark:border-[#2A3342]"
+            >
+              {currentMaterialSpec.thicknessesMm.map((t) => (
+                <option key={t} value={t}>
+                  {t.toFixed(1)}mm
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Cutting machine profile"
+              data-testid="vf-machine-select"
+              value={machineId}
+              onChange={(e) =>
+                applyMaterialMachinePreset(
+                  materialId,
+                  thicknessMm,
+                  e.target.value as MachineProfileId,
+                )
+              }
+              className="h-full px-1.5 bg-transparent text-[11.5px] text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer"
+            >
+              {Object.values(MACHINE_PROFILES).map((mp) => (
+                <option key={mp.id} value={mp.id}>
+                  {mp.shortLabel}
+                </option>
+              ))}
+            </select>
+          </div>
 
-          <label className="inline-flex items-center gap-1 h-8 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11.5px]">
+          <label className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px]">
             <span className="text-[#6B7280] dark:text-[#9CA3AF]">W:</span>
             <input
               type="number"
@@ -531,7 +676,7 @@ export function VectorForgeWorkbench({
                 if (Number.isFinite(v) && v > 0) setTargetWidthMm(v);
               }}
               aria-label="Target width in millimeters"
-              className="w-11 bg-transparent text-[#111827] dark:text-[#F3F4F6] font-semibold outline-none"
+              className="w-10 bg-transparent text-[#111827] dark:text-[#F3F4F6] font-semibold outline-none"
             />
             <span className="text-[#6B7280] dark:text-[#9CA3AF]">mm</span>
           </label>
@@ -541,34 +686,23 @@ export function VectorForgeWorkbench({
             data-testid="vf-options-toggle"
             onClick={() => setSettingsOpen((v) => !v)}
             aria-expanded={settingsOpen}
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[12px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer whitespace-nowrap"
+            aria-label="Advanced CAM Tuning"
+            title="Advanced CAM Tuning"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer whitespace-nowrap"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>Options &amp; Pack</span>
+            <span>CAM Tuning</span>
             {settingsOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
 
-        {/* Right Exports (SVG, DXF, PDF, Full Pack) + Dark Mode Switch */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <select
-            aria-label="Export view"
-            value={exportView}
-            onChange={(e) => setExportView(e.target.value as ExportViewId)}
-            className="h-8 max-w-[138px] px-2 rounded-full bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer truncate"
-          >
-            {exportOptions.map((opt) => (
-              <option key={opt.id} value={opt.id} disabled={!opt.available}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-
+        {/* Right: Direct Machine Exports + Dark Mode */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => handleDownload('svg')}
             disabled={!result}
-            className="inline-flex items-center gap-1 h-8 px-2 rounded-full bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
           >
             <FileSpreadsheet className="w-3 h-3" />
             <span>SVG</span>
@@ -578,7 +712,7 @@ export function VectorForgeWorkbench({
             type="button"
             onClick={() => handleDownload('dxf')}
             disabled={!result}
-            className="inline-flex items-center gap-1 h-8 px-2 rounded-full bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
           >
             <Download className="w-3 h-3" />
             <span>DXF</span>
@@ -586,18 +720,30 @@ export function VectorForgeWorkbench({
 
           <button
             type="button"
-            data-testid="vf-download-pdf"
-            onClick={handleDownloadPdf}
-            disabled={!result || packingStatus !== 'idle'}
-            title="Download 2-sheet A3 PDF using your uploaded image directly as reference"
-            className="inline-flex items-center gap-1 h-8 px-2 rounded-full bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] disabled:opacity-50 cursor-pointer"
+            data-testid="vf-download-gcode"
+            onClick={() => handleDownload('nc')}
+            disabled={!camPlan}
+            title="Download G21 mm G-Code (.nc) with kerf compensation and scrap-side lead-ins"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer whitespace-nowrap"
           >
-            {packingStatus === 'pdf' ? (
+            <Cpu className="w-3 h-3" />
+            <span>G-Code</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="vf-download-job-pdf"
+            onClick={handleDownloadJobSheetPdf}
+            disabled={!camPlan || packingStatus !== 'idle'}
+            title="Download 1-page printable Operator Shop Setup & Job Sheet PDF"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+          >
+            {packingStatus === 'job' ? (
               <Loader2 className="w-3 h-3 animate-spin" />
             ) : (
               <FileText className="w-3 h-3" />
             )}
-            <span>PDF</span>
+            <span>Job PDF</span>
           </button>
 
           <button
@@ -605,13 +751,13 @@ export function VectorForgeWorkbench({
             data-testid="vf-download-pack"
             onClick={handleDownloadFullPack}
             disabled={!result || packingStatus !== 'idle'}
-            title="Download complete Machinist ZIP Pack (SVG, DXF, 2-Sheet Reference PDF, JSON Specs, & Machinist Summary)"
-            className="inline-flex items-center gap-1 h-8 px-2.5 rounded-full bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] font-mono text-[11px] font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            title="Download complete Operator Job Pack ZIP (DXF, G-Code .nc, SVG, Job Sheet PDF, Drawing PDF & Summary)"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] font-mono text-[11px] font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >
             {packingStatus === 'zip' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 className="w-3 h-3 animate-spin" />
             ) : (
-              <Archive className="w-3.5 h-3.5" />
+              <Archive className="w-3 h-3" />
             )}
             <span>Full Pack</span>
           </button>
@@ -622,51 +768,89 @@ export function VectorForgeWorkbench({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
-            className="w-8 h-8 rounded-full bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] flex items-center justify-center text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+            className="w-7 h-7 rounded-md bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] flex items-center justify-center text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
           >
-            {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
           </button>
         </div>
       </header>
 
-      {/* Collapsible Minimalist CNC Validation & Engine Parameters Panel */}
+      {/* Collapsible Advanced CAM Tuning Drawer (Closed by Default) */}
       {settingsOpen && (
-        <div className="px-4 py-3 bg-[#FFFFFF] dark:bg-[#121824] border-b border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center gap-4 text-[12px] shrink-0">
-          <div className="flex items-center gap-1.5">
-            <span className="font-mono text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">PRESET:</span>
-            {(['laser', 'plasma', 'router', 'custom'] as const).map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => handleSelectPreset(p)}
-                className={`px-2.5 py-1 rounded font-mono text-[11px] border cursor-pointer ${
-                  preset === p
-                    ? 'bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827] border-[#111827] dark:border-[#F3F4F6]'
-                    : 'bg-[#F7F7F8] dark:bg-[#1B2230] text-[#374151] dark:text-[#D1D5DB] border-[#E5E7EB] dark:border-[#2A3342]'
-                }`}
-              >
-                {p.toUpperCase()}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex items-center gap-2 font-mono text-[11px]">
+        <div
+          data-testid="vf-advanced-cam-drawer"
+          className="px-4 py-3 bg-[#FFFFFF] dark:bg-[#121824] border-b border-[#E5E7EB] dark:border-[#232C3B] flex flex-col gap-2.5 text-[12px] shrink-0"
+        >
+          {/* Row 1: CAM Cutting & Lead-In Tuning */}
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <span className="text-[#6B7280] dark:text-[#9CA3AF] font-semibold">CAM RULES:</span>
             <label className="flex items-center gap-1">
               <span className="text-[#6B7280] dark:text-[#9CA3AF]">Kerf</span>
               <input
                 type="number"
-                step="0.05"
-                min="0.05"
+                step="0.01"
+                min="0"
                 value={kerfMm}
                 onChange={(e) => {
                   const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) {
-                    setPreset('custom');
-                    setKerfMm(v);
-                  }
+                  if (Number.isFinite(v) && v >= 0) setKerfMm(v);
                 }}
-                className="w-14 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+                className="w-13 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
               />
+              <span className="text-[#6B7280]">mm</span>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Feed</span>
+              <input
+                type="number"
+                step="100"
+                min="50"
+                value={feedRateMmMin}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v > 0) setFeedRateMmMin(v);
+                }}
+                className="w-15 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              />
+              <span className="text-[#6B7280]">mm/m</span>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Pierce</span>
+              <input
+                type="number"
+                step="0.05"
+                min="0"
+                value={pierceDelayS}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v >= 0) setPierceDelayS(v);
+                }}
+                className="w-13 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              />
+              <span className="text-[#6B7280]">s</span>
+            </label>
+            <label className="flex items-center gap-1">
+              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Lead-In</span>
+              <select
+                value={leadInType}
+                onChange={(e) => setLeadInType(e.target.value as LeadInType)}
+                className="px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              >
+                <option value="arc">Arc</option>
+                <option value="linear">Linear</option>
+              </select>
+              <input
+                type="number"
+                step="0.2"
+                min="0.2"
+                value={leadInLengthMm}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v >= 0) setLeadInLengthMm(v);
+                }}
+                className="w-12 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              />
+              <span className="text-[#6B7280]">mm</span>
             </label>
             <label className="flex items-center gap-1">
               <span className="text-[#6B7280] dark:text-[#9CA3AF]">Bridge</span>
@@ -677,16 +861,13 @@ export function VectorForgeWorkbench({
                 value={minBridgeMm}
                 onChange={(e) => {
                   const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) {
-                    setPreset('custom');
-                    setMinBridgeMm(v);
-                  }
+                  if (Number.isFinite(v) && v > 0) setMinBridgeMm(v);
                 }}
-                className="w-14 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+                className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
               />
             </label>
             <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">HoleØ</span>
+              <span className="text-[#6B7280] dark:text-[#9CA3AF]">MinØ</span>
               <input
                 type="number"
                 step="0.1"
@@ -694,17 +875,95 @@ export function VectorForgeWorkbench({
                 value={minHoleMm}
                 onChange={(e) => {
                   const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) {
-                    setPreset('custom');
-                    setMinHoleMm(v);
-                  }
+                  if (Number.isFinite(v) && v > 0) setMinHoleMm(v);
+                }}
+                className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={tabsEnabled}
+                onChange={(e) => setTabsEnabled(e.target.checked)}
+                className="accent-[#111827] dark:accent-[#F3F4F6]"
+              />
+              <span>Tabs</span>
+            </label>
+            {tabsEnabled && (
+              <input
+                type="number"
+                step="0.2"
+                min="0.4"
+                value={tabWidthMm}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v > 0.2) setTabWidthMm(v);
+                }}
+                aria-label="Tab width mm"
+                className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              />
+            )}
+            <select
+              aria-label="Post-processor"
+              value={postProcessor}
+              onChange={(e) => setPostProcessor(e.target.value as PostProcessorId)}
+              className="max-w-[190px] px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] truncate"
+            >
+              {POST_PROCESSOR_OPTIONS.map((pp) => (
+                <option key={pp.id} value={pp.id}>
+                  {pp.label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="DXF Version"
+              value={dxfVersion}
+              onChange={(e) => setDxfVersion(e.target.value as DxfVersion)}
+              className="px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+            >
+              <option value="R14">DXF R14</option>
+              <option value="R12">DXF R12</option>
+              <option value="R2010">DXF R2010</option>
+            </select>
+          </div>
+
+          {/* Row 2: Vectorizer Engine Modes & Sheet Bounds */}
+          <div className="flex flex-wrap items-center gap-2 text-[11px] pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B]">
+            <select
+              aria-label="VectorForge tracing mode"
+              value={mode}
+              onChange={(e) => setMode(e.target.value as EngineMode)}
+              className="px-2 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px]"
+            >
+              <option value="auto">Mode: Auto</option>
+              <option value="cad_centerline">Mode: CAD Centerline</option>
+              <option value="polygonal_fretwork">Mode: Polygonal Fretwork</option>
+              <option value="organic_curve">Mode: Organic Curve</option>
+              <option value="contour_logo">Mode: Contour / Fill</option>
+            </select>
+            <label className="inline-flex items-center gap-1 font-mono text-[11px]">
+              <span className="text-[#6B7280]">Sheet:</span>
+              <input
+                type="number"
+                value={sheetWidthMm}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v > 10) setSheetWidthMm(v);
                 }}
                 className="w-14 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
               />
+              <span>×</span>
+              <input
+                type="number"
+                value={sheetHeightMm}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v > 10) setSheetHeightMm(v);
+                }}
+                className="w-14 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+              />
+              <span className="text-[#6B7280]">mm</span>
             </label>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-[11.5px]">
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -712,7 +971,7 @@ export function VectorForgeWorkbench({
                 onChange={(e) => setHollowStrokeDetection(e.target.checked)}
                 className="accent-[#111827] dark:accent-[#F3F4F6]"
               />
-              <span>Hollow/Outlined Text Collapse</span>
+              <span>Hollow Text Collapse</span>
             </label>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
@@ -741,11 +1000,42 @@ export function VectorForgeWorkbench({
               />
               <span>Auto-Grid Snap</span>
             </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="vf-skip-contour-toggle"
+                checked={skipContourView}
+                onChange={(e) => setSkipContourView(e.target.checked)}
+                className="accent-[#111827] dark:accent-[#F3F4F6]"
+              />
+              <span>Skip Contour View</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                data-testid="vf-repeat-shape-toggle"
+                checked={normalizeRepeatedShapes}
+                onChange={(e) => setNormalizeRepeatedShapes(e.target.checked)}
+                className="accent-[#111827] dark:accent-[#F3F4F6]"
+              />
+              <span>Repeat Shape Snap</span>
+            </label>
+            <select
+              aria-label="Contour filter"
+              data-testid="vf-contour-filter"
+              value={contourFilter}
+              onChange={(e) => setContourFilter(e.target.value as ContourFilterMode)}
+              className="px-2 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11px]"
+            >
+              <option value="all">Contours: All</option>
+              <option value="outer_only">Contours: Outer Only</option>
+              <option value="inner_only">Contours: Inner Pockets Only</option>
+            </select>
             <select
               aria-label="Symmetry enforcement"
               value={symmetryMode}
               onChange={(e) => setSymmetryMode(e.target.value as SymmetryMode)}
-              className="px-2 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px]"
+              className="px-2 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11px]"
             >
               <option value="none">Symmetry: None</option>
               <option value="mirror_x">Symmetry: Mirror X</option>
@@ -754,8 +1044,8 @@ export function VectorForgeWorkbench({
             </select>
           </div>
 
-          {/* Machinist Pack & Reference PDF Metadata Row */}
-          <div className="w-full pt-2.5 border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center gap-2.5 text-[11.5px]">
+          {/* Row 3: Operator Job Pack & Reference PDF Metadata */}
+          <div className="w-full pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center gap-2 text-[11.5px]">
             <span className="font-mono text-[10.5px] text-[#6B7280] dark:text-[#9CA3AF]">
               PACK &amp; PDF SPECS:
             </span>
@@ -765,7 +1055,7 @@ export function VectorForgeWorkbench({
               onChange={(e) => setPackTitle(e.target.value)}
               placeholder={sourceName}
               aria-label="Part title"
-              className="w-44 h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px]"
+              className="w-40 h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px]"
             />
             <input
               type="text"
@@ -774,34 +1064,6 @@ export function VectorForgeWorkbench({
               aria-label="Drawing number"
               className="w-24 h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11.5px]"
             />
-            <input
-              list="vf-materials-list"
-              value={material}
-              onChange={(e) => setMaterial(e.target.value)}
-              aria-label="Material"
-              className="w-40 h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px]"
-            />
-            <datalist id="vf-materials-list">
-              {STANDARD_MATERIALS.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
-            <label className="inline-flex items-center gap-1 font-mono text-[11px]">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Thk</span>
-              <input
-                type="number"
-                step="0.5"
-                min="0.5"
-                value={thicknessMm}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) setThicknessMm(v);
-                }}
-                aria-label="Stock thickness mm"
-                className="w-14 h-7 px-1.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11.5px]"
-              />
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">mm</span>
-            </label>
             <input
               list="vf-finishes-list"
               value={finish}
@@ -819,7 +1081,7 @@ export function VectorForgeWorkbench({
               value={tolerances}
               onChange={(e) => setTolerances(e.target.value)}
               aria-label="Tolerances"
-              className="w-40 h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px]"
+              className="w-36 h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11.5px]"
             />
             <input
               type="text"
@@ -827,8 +1089,18 @@ export function VectorForgeWorkbench({
               onChange={(e) => setCustomNotes(e.target.value)}
               placeholder="Optional shop notes for PDF & summary..."
               aria-label="Machinist notes"
-              className="flex-1 min-w-[200px] h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px]"
+              className="flex-1 min-w-[180px] h-7 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11.5px]"
             />
+            <button
+              type="button"
+              data-testid="vf-download-pdf"
+              onClick={handleDownloadPdf}
+              disabled={!result || packingStatus !== 'idle'}
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] font-mono text-[11px] font-medium hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+            >
+              <FileText className="w-3 h-3" />
+              <span>2-Sheet PDF</span>
+            </button>
             <button
               type="button"
               data-testid="vf-download-summary"
@@ -862,7 +1134,7 @@ export function VectorForgeWorkbench({
                   : 'text-[#4B5563] dark:text-[#9CA3AF]'
               }`}
             >
-              Side-by-Side (B&amp;W Hairline)
+              Side-by-Side
             </button>
             <button
               type="button"
@@ -873,28 +1145,55 @@ export function VectorForgeWorkbench({
                   : 'text-[#4B5563] dark:text-[#9CA3AF]'
               }`}
             >
-              Overlay Diff (CAM Layers)
+              Overlay Diff
+            </button>
+            <button
+              type="button"
+              data-testid="vf-tab-toolpath-sim"
+              onClick={() => setInspectTab('toolpath_sim')}
+              className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11.5px] font-medium cursor-pointer ${
+                inspectTab === 'toolpath_sim'
+                  ? 'bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827]'
+                  : 'text-[#4B5563] dark:text-[#9CA3AF]'
+              }`}
+            >
+              <PlayCircle className="w-3.5 h-3.5" />
+              <span>Toolpath Sim</span>
+            </button>
+            <button
+              type="button"
+              data-testid="vf-tab-svg-xml"
+              onClick={() => setInspectTab('svg_xml')}
+              className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-[11.5px] font-medium cursor-pointer ${
+                inspectTab === 'svg_xml'
+                  ? 'bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827]'
+                  : 'text-[#4B5563] dark:text-[#9CA3AF]'
+              }`}
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span>SVG XML</span>
             </button>
           </div>
 
-          {result?.dualView?.available && (
-            <div className="inline-flex p-0.5 rounded-full bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B]">
-              {(['centerline', 'contour', 'split'] as const).map((dv) => (
-                <button
-                  key={dv}
-                  type="button"
-                  onClick={() => setDualViewMode(dv)}
-                  className={`px-2.5 py-1 rounded-full font-mono text-[11px] capitalize cursor-pointer ${
-                    dualViewMode === dv
-                      ? 'bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827]'
-                      : 'text-[#4B5563] dark:text-[#9CA3AF]'
-                  }`}
-                >
-                  {dv === 'split' ? 'Split View' : `${dv} View`}
-                </button>
-              ))}
-            </div>
-          )}
+          {result?.dualView?.available &&
+            (inspectTab === 'side_by_side' || inspectTab === 'overlay') && (
+              <div className="inline-flex p-0.5 rounded-full bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B]">
+                {(['centerline', 'contour', 'split'] as const).map((dv) => (
+                  <button
+                    key={dv}
+                    type="button"
+                    onClick={() => setDualViewMode(dv)}
+                    className={`px-2.5 py-1 rounded-full font-mono text-[11px] capitalize cursor-pointer ${
+                      dualViewMode === dv
+                        ? 'bg-[#111827] dark:bg-[#F3F4F6] text-white dark:text-[#111827]'
+                        : 'text-[#4B5563] dark:text-[#9CA3AF]'
+                    }`}
+                  >
+                    {dv === 'split' ? 'Split View' : `${dv} View`}
+                  </button>
+                ))}
+              </div>
+            )}
 
           {inspectTab === 'overlay' && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -941,36 +1240,51 @@ export function VectorForgeWorkbench({
           )}
         </div>
 
-        {/* Zoom Controls */}
-        <div className="inline-flex items-center rounded-full bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] px-1.5 h-7">
-          <button
-            type="button"
-            aria-label="Zoom out"
-            onClick={() => setZoomPct((z) => Math.max(50, z - 25))}
-            className="p-1 text-[#4B5563] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white cursor-pointer"
+        {/* Export View Filter + Zoom Controls */}
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="Export view"
+            value={exportView}
+            onChange={(e) => setExportView(e.target.value as ExportViewId)}
+            className="h-7 max-w-[148px] px-2 rounded-full bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] font-mono text-[11px] text-[#111827] dark:text-[#F3F4F6] outline-none cursor-pointer truncate"
           >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoomPct(100)}
-            className="px-2 font-mono text-[11px] cursor-pointer"
-          >
-            {zoomPct}%
-          </button>
-          <button
-            type="button"
-            aria-label="Zoom in"
-            onClick={() => setZoomPct((z) => Math.min(300, z + 25))}
-            className="p-1 text-[#4B5563] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white cursor-pointer"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
+            {exportOptions.map((opt) => (
+              <option key={opt.id} value={opt.id} disabled={!opt.available}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+
+          <div className="inline-flex items-center rounded-full bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] px-1.5 h-7">
+            <button
+              type="button"
+              aria-label="Zoom out"
+              onClick={() => setZoomPct((z) => Math.max(50, z - 25))}
+              className="p-1 text-[#4B5563] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomPct(100)}
+              className="px-2 font-mono text-[11px] cursor-pointer"
+            >
+              {zoomPct}%
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              onClick={() => setZoomPct((z) => Math.min(300, z + 25))}
+              className="p-1 text-[#4B5563] dark:text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Maximized Vector Canvas Workspace */}
-      <main className="flex-1 overflow-auto cad-stage-grid p-4 flex items-center justify-center">
+      {/* Main Workspace */}
+      <main className="flex-1 overflow-auto cad-stage-grid p-4 flex items-start justify-center">
         {result && inspectTab === 'side_by_side' && (
           <div
             style={{ transform: `scale(${zoomPct / 100})`, transformOrigin: 'center center' }}
@@ -997,7 +1311,6 @@ export function VectorForgeWorkbench({
               </div>
             </div>
 
-            {/* Pure Black & White Hairline Vector Preview (or Split Centerline + Contour) */}
             {dualViewMode === 'split' && result.dualView?.available ? (
               <>
                 <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
@@ -1103,20 +1416,39 @@ export function VectorForgeWorkbench({
             </div>
           </div>
         )}
+
+        {camPlan && inspectTab === 'toolpath_sim' && (
+          <ToolpathSimView plan={camPlan} zoomPct={zoomPct} />
+        )}
+
+        {resolvedExport && inspectTab === 'svg_xml' && (
+          <div
+            data-testid="vf-svg-xml-panel"
+            className="w-full max-w-[1100px] bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-4 flex flex-col max-h-[600px]"
+          >
+            <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#E5E7EB] dark:border-[#232C3B] font-mono text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+              <span>CAM SVG XML · {resolvedExport.label}</span>
+              <span>{(resolvedExport.svg.length / 1024).toFixed(1)} KB</span>
+            </div>
+            <pre className="flex-1 overflow-auto p-3 rounded-lg bg-[#F7F7F8] dark:bg-[#0B0F17] font-mono text-[11px] leading-relaxed text-[#111827] dark:text-[#E5E7EB]">
+              {resolvedExport.svg}
+            </pre>
+          </div>
+        )}
       </main>
 
-      {/* Bottom Engine Diagnostics Bar */}
+      {/* Bottom Engine & CAM Diagnostics Bar */}
       {result && (
         <footer className="px-4 py-2 bg-[#FFFFFF] dark:bg-[#121824] border-t border-[#E5E7EB] dark:border-[#232C3B] flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono shrink-0">
           <div className="flex flex-wrap items-center gap-3 text-[#4B5563] dark:text-[#9CA3AF]">
             <span>
-              MODE: <strong className="text-[#111827] dark:text-[#F3F4F6]">{result.resolvedMode}</strong>
+              PRESET:{' '}
+              <strong className="text-[#111827] dark:text-[#F3F4F6]">
+                {camPlan?.preset.presetLabel ?? `${thicknessMm}mm ${currentMaterialSpec.name}`}
+              </strong>
             </span>
             <span>
-              L/O/A/C:{' '}
-              <strong className="text-[#111827] dark:text-[#F3F4F6]">
-                {result.lineCount}/{result.circleCount}/{result.arcCount}/{result.bezierCount}
-              </strong>
+              MODE: <strong className="text-[#111827] dark:text-[#F3F4F6]">{result.resolvedMode}</strong>
             </span>
             <span>
               LAYERS:{' '}
@@ -1124,23 +1456,21 @@ export function VectorForgeWorkbench({
                 Outer {result.outerCount} · Pockets {result.holeCount} · Score {result.featureCount}
               </strong>
             </span>
-            {result.hollowTextDetected && (
-              <span className="px-1.5 py-0.5 rounded bg-[#F3F4F6] dark:bg-[#1B2230] text-[#111827] dark:text-[#F3F4F6]">
-                HOLLOW TEXT
-              </span>
-            )}
-            {result.autoGridDetected && (
-              <span className="px-1.5 py-0.5 rounded bg-[#F3F4F6] dark:bg-[#1B2230] text-[#111827] dark:text-[#F3F4F6]">
-                GRID {result.autoGridDetected.cols}×{result.autoGridDetected.rows}
+            {camPlan && (
+              <span>
+                CAM:{' '}
+                <strong className="text-[#111827] dark:text-[#F3F4F6]">
+                  {camPlan.pierceCount} pierces · {camPlan.estimatedTimeS.toFixed(1)}s
+                </strong>
               </span>
             )}
           </div>
 
           <div className="flex items-center gap-3">
-            {result.validation.warnings.length > 0 && (
+            {camPlan && camPlan.status !== 'ready' && (
               <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
                 <ShieldAlert className="w-3.5 h-3.5" />
-                <span>{result.validation.warnings.length} CAM Hazard(s)</span>
+                <span>{camPlan.statusLabel}</span>
               </span>
             )}
             <span className="inline-flex items-center gap-1 text-[#6B7280] dark:text-[#9CA3AF]">
@@ -1148,7 +1478,7 @@ export function VectorForgeWorkbench({
               <span>{result.elapsedMs.toFixed(0)} ms</span>
             </span>
             <span className="inline-flex items-center gap-1 text-[#6B7280] dark:text-[#9CA3AF]">
-              <FileCode className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5" />
               <span>{(result.svgBytes / 1024).toFixed(1)} KB</span>
             </span>
           </div>

@@ -5743,8 +5743,8 @@ def validate_cam_manufacturability(
     )
 
 
-def export_dxf(svg_xml: str) -> bytes:
-    """Export CAM SVG layers (`outer_perimeter`, `inner_pockets`, `centerlines_score`) to ASCII R2010 DXF in mm."""
+def export_dxf(svg_xml: str, version: Literal["R14", "R12", "R2010"] = "R14") -> bytes:
+    """Export CAM SVG layers (`outer_perimeter`, `inner_pockets`, `centerlines_score`) to ASCII R12/R14/R2010 DXF in mm ($INSUNITS=4)."""
     root = ET.fromstring(svg_xml)
     vb = (root.attrib.get("viewBox") or "0 0 100 100").split()
     vb_h = float(vb[3]) if len(vb) >= 4 else 100.0
@@ -5758,11 +5758,34 @@ def export_dxf(svg_xml: str) -> bytes:
         "centerlines": ("ETCH_SCORE", 3),
         "features": ("ETCH_SCORE", 3),
     }
+    acad_ver_map = {"R12": "AC1009", "R14": "AC1014", "R2010": "AC1024"}
+    acad_ver = acad_ver_map.get(version, "AC1014")
+    ezdxf_ver = version if version in ("R12", "R14", "R2010") else "R14"
+
+    seen_segments: set[tuple[str, int, int, int, int]] = set()
+    seen_circles: set[tuple[str, int, int, int]] = set()
+
+    def _is_dup_seg(layer: str, x1: float, y1: float, x2: float, y2: float) -> bool:
+        p1 = (round(x1 * 100), round(y1 * 100))
+        p2 = (round(x2 * 100), round(y2 * 100))
+        key = (layer, p1[0], p1[1], p2[0], p2[1]) if p1 <= p2 else (layer, p2[0], p2[1], p1[0], p1[1])
+        if key in seen_segments:
+            return True
+        seen_segments.add(key)
+        return False
+
+    def _is_dup_circle(layer: str, cx: float, cy: float, r: float) -> bool:
+        key = (layer, round(cx * 100), round(cy * 100), round(r * 100))
+        if key in seen_circles:
+            return True
+        seen_circles.add(key)
+        return False
 
     if _HAS_EZDXF:
-        doc = ezdxf.new("R2010")
+        doc = ezdxf.new(ezdxf_ver)
         doc.units = ezdxf.units.MM
-        doc.header["$INSUNITS"] = 4
+        if "$INSUNITS" in doc.header:
+            doc.header["$INSUNITS"] = 4
         msp = doc.modelspace()
         for layer_name, color in {("OUTER_CUT", 1), ("INNER_POCKET", 5), ("ETCH_SCORE", 3)}:
             if layer_name not in doc.layers:
@@ -5775,7 +5798,8 @@ def export_dxf(svg_xml: str) -> bytes:
                 cx = float(circ.attrib["cx"])
                 cy = vb_h - float(circ.attrib["cy"])
                 r = float(circ.attrib["r"])
-                msp.add_circle((cx, cy), radius=r, dxfattribs={"layer": dxf_layer})
+                if not _is_dup_circle(dxf_layer, cx, cy, r):
+                    msp.add_circle((cx, cy), radius=r, dxfattribs={"layer": dxf_layer})
             for p_el in grp.findall(f"{{{SVG_NS}}}path"):
                 d_str = p_el.attrib.get("d", "")
                 segs = _extract_line_segments_from_d(d_str)
@@ -5784,18 +5808,39 @@ def export_dxf(svg_xml: str) -> bytes:
                 if "Z" in d_str or "z" in d_str:
                     pts = [(segs[0][0], vb_h - segs[0][1])] + [(s[2], vb_h - s[3]) for s in segs[:-1]]
                     if len(pts) >= 2:
-                        msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": dxf_layer})
+                        if ezdxf_ver == "R12":
+                            msp.add_polyline2d(pts, close=True, dxfattribs={"layer": dxf_layer})
+                        else:
+                            msp.add_lwpolyline(pts, close=True, dxfattribs={"layer": dxf_layer})
                 else:
                     for x1, y1, x2, y2 in segs:
-                        msp.add_line((x1, vb_h - y1), (x2, vb_h - y2), dxfattribs={"layer": dxf_layer})
+                        if not _is_dup_seg(dxf_layer, x1, vb_h - y1, x2, vb_h - y2):
+                            msp.add_line((x1, vb_h - y1), (x2, vb_h - y2), dxfattribs={"layer": dxf_layer})
 
         stream = io.StringIO()
         doc.write(stream)
         return stream.getvalue().encode("ascii", errors="replace")
 
-    # Pure-Python ASCII R2010 DXF fallback
-    lines = ["0", "SECTION", "2", "HEADER", "9", "$ACADVER", "1", "AC1024", "9", "$INSUNITS", "70", "4", "0", "ENDSEC"]
-    lines += ["0", "SECTION", "2", "ENTITIES"]
+    # Pure-Python ASCII R12/R14 DXF fallback with $INSUNITS=4, color-coded layers, and closed polylines
+    lines = [
+        "0", "SECTION",
+        "2", "HEADER",
+        "9", "$ACADVER", "1", acad_ver,
+        "9", "$INSUNITS", "70", "4",
+        "0", "ENDSEC",
+        "0", "SECTION",
+        "2", "TABLES",
+        "0", "TABLE",
+        "2", "LAYER",
+        "70", "3",
+        "0", "LAYER", "2", "OUTER_CUT", "70", "0", "62", "1", "6", "CONTINUOUS",
+        "0", "LAYER", "2", "INNER_POCKET", "70", "0", "62", "5", "6", "CONTINUOUS",
+        "0", "LAYER", "2", "ETCH_SCORE", "70", "0", "62", "3", "6", "CONTINUOUS",
+        "0", "ENDTAB",
+        "0", "ENDSEC",
+        "0", "SECTION",
+        "2", "ENTITIES",
+    ]
     for grp in root.findall(f"{{{SVG_NS}}}g"):
         gid = grp.attrib.get("id", "")
         dxf_layer, _ = layer_map.get(gid, ("OUTER_CUT", 7))
@@ -5803,16 +5848,35 @@ def export_dxf(svg_xml: str) -> bytes:
             cx = float(circ.attrib["cx"])
             cy = vb_h - float(circ.attrib["cy"])
             r = float(circ.attrib["r"])
-            lines += ["0", "CIRCLE", "8", dxf_layer, "10", f"{cx:.4f}", "20", f"{cy:.4f}", "40", f"{r:.4f}"]
+            if not _is_dup_circle(dxf_layer, cx, cy, r):
+                lines += ["0", "CIRCLE", "8", dxf_layer, "10", f"{cx:.4f}", "20", f"{cy:.4f}", "40", f"{r:.4f}"]
         for p_el in grp.findall(f"{{{SVG_NS}}}path"):
-            for x1, y1, x2, y2 in _extract_line_segments_from_d(p_el.attrib.get("d", "")):
-                lines += [
-                    "0", "LINE", "8", dxf_layer,
-                    "10", f"{x1:.4f}", "20", f"{vb_h - y1:.4f}",
-                    "11", f"{x2:.4f}", "21", f"{vb_h - y2:.4f}",
-                ]
+            d_str = p_el.attrib.get("d", "")
+            segs = _extract_line_segments_from_d(d_str)
+            if not segs:
+                continue
+            if ("Z" in d_str or "z" in d_str) and len(segs) >= 3:
+                pts = [(segs[0][0], vb_h - segs[0][1])] + [(s[2], vb_h - s[3]) for s in segs[:-1]]
+                if version == "R12":
+                    lines += ["0", "POLYLINE", "8", dxf_layer, "66", "1", "70", "1"]
+                    for px, py in pts:
+                        lines += ["0", "VERTEX", "8", dxf_layer, "10", f"{px:.4f}", "20", f"{py:.4f}"]
+                    lines += ["0", "SEQEND"]
+                else:
+                    lines += ["0", "LWPOLYLINE", "8", dxf_layer, "90", str(len(pts)), "70", "1"]
+                    for px, py in pts:
+                        lines += ["10", f"{px:.4f}", "20", f"{py:.4f}"]
+            else:
+                for x1, y1, x2, y2 in segs:
+                    if not _is_dup_seg(dxf_layer, x1, vb_h - y1, x2, vb_h - y2):
+                        lines += [
+                            "0", "LINE", "8", dxf_layer,
+                            "10", f"{x1:.4f}", "20", f"{vb_h - y1:.4f}",
+                            "11", f"{x2:.4f}", "21", f"{vb_h - y2:.4f}",
+                        ]
     lines += ["0", "ENDSEC", "0", "EOF", ""]
     return "\n".join(lines).encode("ascii")
+
 
 
 def _measure_svg_path_stats(d: str) -> tuple[float, float, float, float, float, float, int, bool] | None:

@@ -294,26 +294,27 @@ export function collapseCornerBevels(
 }
 
 /**
- * Collapses tiny 1–2 segment diagonal anti-aliased bevels (< 1.2 mm or < 4 source px,
- * strictly guarded below 1.5 mm so intentional chamfers > 1.5 mm are preserved) connecting
- * horizontal and vertical edges (within ±3° of 0°/90°) into crisp 90° intersections.
+ * Collapses tiny 1–2 segment diagonal anti-aliased bevels (< 1.2 mm or <= 4.2 source px,
+ * strictly preserving intentional >= 1.5 mm macro chamfers) connecting near-horizontal and
+ * near-vertical edges (within ±4.5° of 0°/90°) into crisp 90° intersections.
  */
 export function collapseOrthoCornerAntialiasing(
   pts: Point[],
   closed: boolean,
   scaleMm: number,
   upscaleFactor = 1.0,
-  orthoTolDeg = 3.0,
+  orthoTolDeg = 4.5,
 ): Point[] {
   if (pts.length < 4 || scaleMm <= 0) return pts;
   const chamferGuardPx = 1.48 / Math.max(1e-5, scaleMm);
-  const maxDiagLenPx = Math.min(
-    chamferGuardPx,
-    Math.max(4.0 * upscaleFactor, 1.2 / Math.max(1e-5, scaleMm)),
+  const rasterAaPx = 4.2 * upscaleFactor;
+  const maxDiagLenPx = Math.max(
+    rasterAaPx,
+    Math.min(chamferGuardPx, Math.max(4.0 * upscaleFactor, 1.2 / Math.max(1e-5, scaleMm))),
   );
   if (maxDiagLenPx <= 0.5) return pts;
 
-  const minNeighborLenPx = Math.max(3.0 * upscaleFactor, 0.8 / Math.max(1e-5, scaleMm));
+  const minNeighborLenPx = Math.max(2.5 * upscaleFactor, Math.min(6.0 * upscaleFactor, 0.8 / Math.max(1e-5, scaleMm)));
   const sinTol = Math.sin((orthoTolDeg * Math.PI) / 180);
   const out = pts.map((p) => ({ x: p.x, y: p.y }));
 
@@ -424,6 +425,132 @@ export function collapseOrthoCornerAntialiasing(
         }
       }
     }
+  }
+  return out;
+}
+
+/**
+ * Detects near-90° corners formed by near-horizontal and near-vertical edges (±maxDriftDeg)
+ * and locks those axis-aligned segments to exact H/V rays meeting at crisp 90° intersections.
+ */
+export function snapNearOrthoCorners(
+  pts: Point[],
+  closed: boolean,
+  upscaleFactor = 1.0,
+  maxDriftDeg = 4.5,
+): Point[] {
+  const n = pts.length;
+  if (n < 3) return pts;
+  const segCount = closed ? n : n - 1;
+  const sinTol = Math.sin((maxDriftDeg * Math.PI) / 180);
+  const minAxisLen = Math.max(3.0, 2.0 * upscaleFactor);
+
+  type AxisKind = 'H' | 'V' | null;
+  const rawKinds: AxisKind[] = [];
+  const segLens: number[] = [];
+  for (let s = 0; s < segCount; s++) {
+    const a = pts[s];
+    const b = pts[(s + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    segLens.push(len);
+    if (len < minAxisLen) {
+      rawKinds.push(null);
+    } else if (Math.abs(dy) / len <= sinTol) {
+      rawKinds.push('H');
+    } else if (Math.abs(dx) / len <= sinTol) {
+      rawKinds.push('V');
+    } else {
+      rawKinds.push(null);
+    }
+  }
+
+  // Only force segments > 2° to H/V when at least one neighboring edge forms an orthogonal (H<->V) corner
+  const lockedKind: AxisKind[] = rawKinds.map((kind, s) => {
+    if (!kind) return null;
+    const a = pts[s];
+    const b = pts[(s + 1) % n];
+    const driftSin =
+      kind === 'H'
+        ? Math.abs(b.y - a.y) / Math.max(1e-6, segLens[s])
+        : Math.abs(b.x - a.x) / Math.max(1e-6, segLens[s]);
+    if (driftSin <= Math.sin((2.0 * Math.PI) / 180)) return kind;
+    const prevS = s > 0 ? s - 1 : closed ? segCount - 1 : -1;
+    const nextS = s + 1 < segCount ? s + 1 : closed ? 0 : -1;
+    const orthoTarget = kind === 'H' ? 'V' : 'H';
+    if (
+      (prevS >= 0 && rawKinds[prevS] === orthoTarget) ||
+      (nextS >= 0 && rawKinds[nextS] === orthoTarget)
+    ) {
+      return kind;
+    }
+    return null;
+  });
+
+  if (lockedKind.every((k) => k === null)) return pts;
+
+  const dirs: Point[] = [];
+  const anchors: Point[] = [];
+  for (let s = 0; s < segCount; s++) {
+    const a = pts[s];
+    const b = pts[(s + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.max(1e-6, segLens[s]);
+    if (!closed && s === 0) {
+      anchors.push({ x: a.x, y: a.y });
+    } else if (!closed && s === segCount - 1) {
+      anchors.push({ x: b.x, y: b.y });
+    } else {
+      anchors.push({ x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 });
+    }
+    if (lockedKind[s] === 'H') {
+      dirs.push({ x: dx >= 0 ? 1 : -1, y: 0 });
+    } else if (lockedKind[s] === 'V') {
+      dirs.push({ x: 0, y: dy >= 0 ? 1 : -1 });
+    } else {
+      dirs.push({ x: dx / len, y: dy / len });
+    }
+  }
+
+  const maxReach = Math.max(6.0, 4.5 * upscaleFactor);
+  const intersect = (m1: Point, d1: Point, m2: Point, d2: Point): Point | null => {
+    const det = d1.x * d2.y - d1.y * d2.x;
+    if (Math.abs(det) < 0.05) return null;
+    const t = ((m2.x - m1.x) * d2.y - (m2.y - m1.y) * d2.x) / det;
+    return { x: m1.x + t * d1.x, y: m1.y + t * d1.y };
+  };
+
+  const out: Point[] = [];
+  for (let i = 0; i < n; i++) {
+    const orig = pts[i];
+    if (!closed && (i === 0 || i === n - 1)) {
+      out.push({ x: orig.x, y: orig.y });
+      continue;
+    }
+
+    const pIdx = (i - 1 + segCount) % segCount;
+    const nIdx = i % segCount;
+    if (lockedKind[pIdx] && lockedKind[nIdx] && lockedKind[pIdx] !== lockedKind[nIdx]) {
+      const inter = intersect(anchors[pIdx], dirs[pIdx], anchors[nIdx], dirs[nIdx]);
+      const localReach = Math.max(
+        maxReach,
+        (segLens[pIdx] + segLens[nIdx]) * sinTol * 0.85,
+      );
+      if (inter && Math.hypot(inter.x - orig.x, inter.y - orig.y) <= localReach) {
+        out.push(inter);
+        continue;
+      }
+    }
+    if (lockedKind[pIdx] || lockedKind[nIdx]) {
+      const inter = intersect(anchors[pIdx], dirs[pIdx], anchors[nIdx], dirs[nIdx]);
+      if (inter && Math.hypot(inter.x - orig.x, inter.y - orig.y) <= maxReach) {
+        out.push(inter);
+        continue;
+      }
+    }
+    out.push({ x: orig.x, y: orig.y });
   }
   return out;
 }
@@ -547,6 +674,7 @@ export function snapCadAngles(
   pts: Point[],
   closed: boolean,
   tolDeg = 1.5,
+  upscaleFactor = 1.0,
 ): Point[] {
   if (pts.length < 2) return pts;
   const n = pts.length;
@@ -584,6 +712,7 @@ export function snapCadAngles(
     return { x: m1.x + t * d1.x, y: m1.y + t * d1.y };
   };
 
+  const maxSnapShift = Math.max(4.5, 4.0 * upscaleFactor);
   const out: Point[] = [];
   for (let i = 0; i < n; i++) {
     if (!closed && i === 0) {
@@ -603,7 +732,7 @@ export function snapCadAngles(
     const prevIdx = (i - 1 + segCount) % segCount;
     const nextIdx = i % segCount;
     const inter = intersectLines(mids[prevIdx], dirs[prevIdx], mids[nextIdx], dirs[nextIdx]);
-    if (inter && Math.hypot(inter.x - pts[i].x, inter.y - pts[i].y) <= 4.0) {
+    if (inter && Math.hypot(inter.x - pts[i].x, inter.y - pts[i].y) <= maxSnapShift) {
       out.push(inter);
     } else {
       out.push({ x: pts[i].x, y: pts[i].y });
@@ -888,40 +1017,143 @@ export interface SkeletonChainItem {
 }
 
 /**
- * Prunes short open spurs (< minSpurLenPx) connected to higher-degree junctions
- * so skeletonized thin-line logos & CAD corners have zero tiny whisker artifacts.
+ * Iteratively prunes short open spurs (< minSpurLenPx) connected to higher-degree junctions,
+ * then stitches degree-2 open chain fragments back into continuous curves/closed loops
+ * so angled/curved line-art (stars, leaves, glyphs) stays continuous with zero stray dots or whisker stubs.
  */
 export function pruneSkeletonSpurs(
   chains: SkeletonChainItem[],
   minSpurLenPx: number,
 ): SkeletonChainItem[] {
-  if (minSpurLenPx <= 0 || chains.length <= 1) return chains;
+  if (chains.length === 0) return chains;
 
   const keyOf = (p: Point) => `${Math.round(p.x * 2)}:${Math.round(p.y * 2)}`;
-  const degree = new Map<string, number>();
-  for (const ch of chains) {
-    if (ch.closed || ch.points.length < 2) continue;
-    const k0 = keyOf(ch.points[0]);
-    const k1 = keyOf(ch.points[ch.points.length - 1]);
-    degree.set(k0, (degree.get(k0) ?? 0) + 1);
-    degree.set(k1, (degree.get(k1) ?? 0) + 1);
+  const chainLen = (pts: Point[]) => {
+    let len = 0;
+    for (let i = 1; i < pts.length; i++) {
+      len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    }
+    return len;
+  };
+
+  let cur = chains.map((c) => ({ points: c.points, closed: c.closed }));
+
+  // Pass 1: Iterative branch spur pruning until convergence
+  if (minSpurLenPx > 0 && cur.length > 1) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const degree = new Map<string, number>();
+      for (const ch of cur) {
+        if (ch.closed || ch.points.length < 2) continue;
+        const k0 = keyOf(ch.points[0]);
+        const k1 = keyOf(ch.points[ch.points.length - 1]);
+        degree.set(k0, (degree.get(k0) ?? 0) + 1);
+        degree.set(k1, (degree.get(k1) ?? 0) + 1);
+      }
+
+      const kept: SkeletonChainItem[] = [];
+      for (const ch of cur) {
+        if (ch.closed) {
+          kept.push(ch);
+          continue;
+        }
+        const len = chainLen(ch.points);
+        if (len >= minSpurLenPx) {
+          kept.push(ch);
+          continue;
+        }
+        const d0 = degree.get(keyOf(ch.points[0])) ?? 1;
+        const d1 = degree.get(keyOf(ch.points[ch.points.length - 1])) ?? 1;
+        // Prune if attached as a spur (one end meets a junction deg>=2 and the other is a free tip deg==1)
+        if ((d0 >= 2 && d1 === 1) || (d1 >= 2 && d0 === 1)) {
+          changed = true;
+          continue;
+        }
+        kept.push(ch);
+      }
+      cur = kept;
+    }
   }
 
-  return chains.filter((ch) => {
-    if (ch.closed) return true;
-    let len = 0;
-    for (let i = 1; i < ch.points.length; i++) {
-      len += Math.hypot(ch.points[i].x - ch.points[i - 1].x, ch.points[i].y - ch.points[i - 1].y);
+  // Pass 2: Stitch open chains sharing degree-2 vertices back into continuous chains or closed loops
+  const closedList: SkeletonChainItem[] = [];
+  const openList: SkeletonChainItem[] = [];
+  for (const ch of cur) {
+    if (ch.closed) {
+      closedList.push(ch);
+    } else if (ch.points.length >= 2) {
+      const k0 = keyOf(ch.points[0]);
+      const k1 = keyOf(ch.points[ch.points.length - 1]);
+      if (k0 === k1 && ch.points.length >= 4) {
+        closedList.push({ points: ch.points.slice(0, -1), closed: true });
+      } else {
+        openList.push(ch);
+      }
     }
-    if (len >= minSpurLenPx) return true;
-    const d0 = degree.get(keyOf(ch.points[0])) ?? 1;
-    const d1 = degree.get(keyOf(ch.points[ch.points.length - 1])) ?? 1;
-    // Prune if attached as a spur (one end is a junction deg>=3 and the other is a free tip deg==1)
-    if ((d0 >= 2 && d1 === 1) || (d1 >= 2 && d0 === 1)) {
-      return false;
+  }
+
+  if (openList.length >= 2) {
+    const incident = new Map<string, number[]>();
+    for (let i = 0; i < openList.length; i++) {
+      const k0 = keyOf(openList[i].points[0]);
+      const k1 = keyOf(openList[i].points[openList[i].points.length - 1]);
+      if (!incident.has(k0)) incident.set(k0, []);
+      if (!incident.has(k1)) incident.set(k1, []);
+      incident.get(k0)!.push(i);
+      if (k1 !== k0) incident.get(k1)!.push(i);
     }
-    return true;
-  });
+
+    const used = new Array<boolean>(openList.length).fill(false);
+
+    const extendFrom = (pts: Point[], atEnd: boolean) => {
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        const tip = atEnd ? pts[pts.length - 1] : pts[0];
+        const kTip = keyOf(tip);
+        const list = incident.get(kTip) ?? [];
+        if (list.length !== 2) break;
+        for (const candIdx of list) {
+          if (used[candIdx]) continue;
+          const cand = openList[candIdx].points;
+          const ck0 = keyOf(cand[0]);
+          const ck1 = keyOf(cand[cand.length - 1]);
+          used[candIdx] = true;
+          if (atEnd) {
+            const add = ck0 === kTip ? cand.slice(1) : [...cand].reverse().slice(1);
+            pts.push(...add);
+          } else {
+            const add = ck1 === kTip ? cand.slice(0, -1) : [...cand].reverse().slice(0, -1);
+            pts.unshift(...add);
+          }
+          progressed = true;
+          break;
+        }
+      }
+    };
+
+    for (let i = 0; i < openList.length; i++) {
+      if (used[i]) continue;
+      used[i] = true;
+      const merged = openList[i].points.map((p) => ({ x: p.x, y: p.y }));
+      extendFrom(merged, true);
+      extendFrom(merged, false);
+
+      if (
+        merged.length >= 4 &&
+        Math.hypot(merged[0].x - merged[merged.length - 1].x, merged[0].y - merged[merged.length - 1].y) <= 1.5
+      ) {
+        merged.pop();
+        closedList.push({ points: merged, closed: true });
+      } else {
+        closedList.push({ points: merged, closed: false });
+      }
+    }
+    return closedList;
+  }
+
+  return [...closedList, ...openList];
 }
 
 export interface OpenChainClassified {
@@ -967,6 +1199,8 @@ export function classifyDashedHiddenChains(
   });
 
   const cands: DashCand[] = [];
+  const junctionDistTolMm = Math.max(0.75, 4.0 * scaleMm);
+  const perpTolMm = Math.max(0.65, 3.0 * scaleMm);
   for (let i = 0; i < openChainsPx.length; i++) {
     const pts = openChainsPx[i];
     if (pts.length < 2) continue;
@@ -978,7 +1212,7 @@ export function classifyDashedHiddenChains(
     }
     const chordPx = Math.hypot(p1.x - p0.x, p1.y - p0.y);
     const lenMm = chordPx * scaleMm;
-    if (lenMm >= 0.8 && lenMm <= 12.0 && chordPx >= 0.9 * pathLenPx) {
+    if (lenMm >= 0.6 && lenMm <= 16.0 && chordPx >= 0.9 * pathLenPx) {
       const m = allMeta[i]!;
       // Connected lattice/frame edges touch non-collinear struts at their endpoints; true dashes are isolated.
       let touchedJunctionEnds = 0;
@@ -991,7 +1225,7 @@ export function classifyDashedHiddenChains(
             Math.hypot(endPt.x - om.p0Mm.x, endPt.y - om.p0Mm.y),
             Math.hypot(endPt.x - om.p1Mm.x, endPt.y - om.p1Mm.y),
           );
-          if (dEnd <= 0.75 && Math.abs(m.ux * om.ux + m.uy * om.uy) < 0.88) {
+          if (dEnd <= junctionDistTolMm && Math.abs(m.ux * om.ux + m.uy * om.uy) < 0.88) {
             touchesOther = true;
             break;
           }
@@ -1026,7 +1260,7 @@ export function classifyDashedHiddenChains(
       const perpMm = Math.abs(-a.uy * dx + a.ux * dy);
       const alongMm = Math.abs(a.ux * dx + a.uy * dy);
       const gapMm = alongMm - (a.lenMm + b.lenMm) * 0.5;
-      if (perpMm <= 0.65 && gapMm >= 0.15 && alongMm <= Math.max(a.lenMm, b.lenMm) * 4.5) {
+      if (perpMm <= perpTolMm && gapMm >= 0.12 && alongMm <= Math.max(a.lenMm, b.lenMm) * 4.5) {
         collinearNeighbors++;
       }
     }
@@ -2581,7 +2815,7 @@ export function snapSharpApexIntersections(
 ): Point[] {
   if (pts.length < 4) return pts;
   const out = pts.map((p) => ({ x: p.x, y: p.y }));
-  const maxGapPx = Math.max(2.5 * upscaleFactor, maxDistMm / Math.max(1e-5, scaleMm));
+  const maxGapPx = Math.max(3.5 * upscaleFactor, maxDistMm / Math.max(1e-5, scaleMm));
 
   const intersect = (a1: Point, a2: Point, b1: Point, b2: Point): Point | null => {
     const d1x = a2.x - a1.x;
@@ -2611,7 +2845,6 @@ export function snapSharpApexIntersections(
       const p1 = out[iNext];
       const pNext2 = out[iNext2];
       const edgeLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-      if (edgeLen > maxGapPx) continue;
 
       const v1x = p0.x - pPrev.x;
       const v1y = p0.y - pPrev.y;
@@ -2619,26 +2852,68 @@ export function snapSharpApexIntersections(
       const v2y = pNext2.y - p1.y;
       const l1 = Math.hypot(v1x, v1y);
       const l2 = Math.hypot(v2x, v2y);
-      if (l1 < Math.max(2.5, edgeLen * 1.4) || l2 < Math.max(2.5, edgeLen * 1.4)) continue;
+      if (edgeLen <= maxGapPx && l1 >= Math.max(2.5, edgeLen * 1.35) && l2 >= Math.max(2.5, edgeLen * 1.35)) {
+        const cosInt = Math.max(-1, Math.min(1, (v1x * -v2x + v1y * -v2y) / (l1 * l2)));
+        const interiorDeg = (Math.acos(cosInt) * 180) / Math.PI;
+        if (interiorDeg < maxAngleDeg && interiorDeg >= 3.0) {
+          const inter = intersect(pPrev, p0, p1, pNext2);
+          if (inter) {
+            const midX = 0.5 * (p0.x + p1.x);
+            const midY = 0.5 * (p0.y + p1.y);
+            const maxReach = Math.max(maxGapPx * 3.5, 7.0 * upscaleFactor);
+            if (
+              Math.hypot(inter.x - midX, inter.y - midY) <= maxReach &&
+              (inter.x - pPrev.x) * v1x + (inter.y - pPrev.y) * v1y > 0 &&
+              (pNext2.x - inter.x) * v2x + (pNext2.y - inter.y) * v2y > 0
+            ) {
+              out[i] = inter;
+              out.splice(iNext, 1);
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
 
-      const cosInt = Math.max(-1, Math.min(1, (v1x * -v2x + v1y * -v2y) / (l1 * l2)));
-      const interiorDeg = (Math.acos(cosInt) * 180) / Math.PI;
-      if (interiorDeg >= maxAngleDeg || interiorDeg < 3.0) continue;
-
-      const inter = intersect(pPrev, p0, p1, pNext2);
-      if (!inter) continue;
-
-      const midX = 0.5 * (p0.x + p1.x);
-      const midY = 0.5 * (p0.y + p1.y);
-      const maxReach = Math.max(maxGapPx * 3.5, 6.0 * upscaleFactor);
-      if (Math.hypot(inter.x - midX, inter.y - midY) > maxReach) continue;
-      if ((inter.x - pPrev.x) * v1x + (inter.y - pPrev.y) * v1y <= 0) continue;
-      if ((pNext2.x - inter.x) * v2x + (pNext2.y - inter.y) * v2y <= 0) continue;
-
-      out[i] = inter;
-      out.splice(iNext, 1);
-      changed = true;
-      break;
+      // Also collapse 2-segment rounded/clipped apex stubs between two flanking walls
+      if (out.length >= 5 && (closed || iNext2 + 1 < n)) {
+        const iNext3 = (i + 3) % n;
+        const pNext3 = out[iNext3];
+        const v3x = pNext3.x - pNext2.x;
+        const v3y = pNext3.y - pNext2.y;
+        const l3 = Math.hypot(v3x, v3y);
+        const span2 = Math.hypot(pNext2.x - p0.x, pNext2.y - p0.y);
+        const step2 = Math.hypot(pNext2.x - p1.x, pNext2.y - p1.y);
+        if (
+          span2 <= maxGapPx * 1.65 &&
+          edgeLen <= maxGapPx &&
+          step2 <= maxGapPx &&
+          l1 >= Math.max(3.5, span2 * 1.4) &&
+          l3 >= Math.max(3.5, span2 * 1.4)
+        ) {
+          const cosInt = Math.max(-1, Math.min(1, (v1x * -v3x + v1y * -v3y) / (l1 * l3)));
+          const interiorDeg = (Math.acos(cosInt) * 180) / Math.PI;
+          if (interiorDeg < maxAngleDeg && interiorDeg >= 3.0) {
+            const inter = intersect(pPrev, p0, pNext2, pNext3);
+            if (inter) {
+              const midX = 0.5 * (p0.x + pNext2.x);
+              const midY = 0.5 * (p0.y + pNext2.y);
+              const maxReach = Math.max(maxGapPx * 4.0, 8.0 * upscaleFactor);
+              if (
+                Math.hypot(inter.x - midX, inter.y - midY) <= maxReach &&
+                (inter.x - pPrev.x) * v1x + (inter.y - pPrev.y) * v1y > 0 &&
+                (pNext3.x - inter.x) * v3x + (pNext3.y - inter.y) * v3y > 0
+              ) {
+                out[i] = inter;
+                const toRemove = [iNext, iNext2].sort((a, b) => b - a);
+                for (const idx of toRemove) out.splice(idx, 1);
+                changed = true;
+                break;
+              }
+            }
+          }
+        }
+      }
     }
   }
   return out;
@@ -3238,11 +3513,19 @@ export function detectHollowOutlinedStrokes(
     }
   }
 
+  // A standalone single thick-pen closed frame/ring (only 1 hollow outer loop with 1 empty inner loop) is a normal closed path, not hollow typography.
+  const outerCount = loops.filter((l) => l.isOuter).length;
+  const singleEmptyRing =
+    hollowOuterIndices.length === 1 &&
+    childrenOf[hollowOuterIndices[0]].length === 1 &&
+    childrenOf[childrenOf[hollowOuterIndices[0]][0]].length === 0;
+
   const isHollowOutlined =
     hollowOuterIndices.length >= 2 ||
-    (hollowOuterIndices.length === 1 &&
+    (!singleEmptyRing &&
+      hollowOuterIndices.length === 1 &&
       leafHollowMatches >= 1 &&
-      (nonCircularMatchedCount >= 1 || loops.filter((l) => l.isOuter).length >= 2));
+      (nonCircularMatchedCount >= 1 || outerCount >= 2));
 
   // Pass 2: When hollow outlined typography is confirmed, also collapse nested depth-2 hollow frames (e.g. cube faces)
   if (isHollowOutlined) {
@@ -3618,6 +3901,365 @@ export function collapseLineArtDoubleWallLoops(
 
   return { suppressedIndices, collapsedMidlines };
 }
+
+export interface NormalizeRepeatedShapesOptions {
+  upscaleFactor?: number;
+  maxRmsPx?: number;
+  maxHausdorffPx?: number;
+}
+
+export interface NormalizeRepeatedShapesResult {
+  polys: Point[][];
+  clusterCount: number;
+  replacedCount: number;
+}
+
+function resampleClosedPolygonUniform(pts: Point[], count = 64): Point[] {
+  const n = pts.length;
+  if (n === 0) return [];
+  if (n === 1) return Array.from({ length: count }, () => ({ x: pts[0].x, y: pts[0].y }));
+  const cum = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    cum[i + 1] = cum[i] + Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  const total = cum[n];
+  if (total < 1e-6) return Array.from({ length: count }, () => ({ x: pts[0].x, y: pts[0].y }));
+  const out: Point[] = [];
+  let seg = 0;
+  for (let k = 0; k < count; k++) {
+    const target = (k / count) * total;
+    while (seg + 1 < n && cum[seg + 1] < target) seg++;
+    const segLen = Math.max(1e-8, cum[seg + 1] - cum[seg]);
+    const t = Math.max(0, Math.min(1, (target - cum[seg]) / segLen));
+    const a = pts[seg];
+    const b = pts[(seg + 1) % n];
+    out.push({ x: a.x + t * (b.x - a.x), y: a.y + t * (b.y - a.y) });
+  }
+  return out;
+}
+
+function measureSymmetricPolyError(
+  aSamples: Point[],
+  aPoly: Point[],
+  bSamples: Point[],
+  bPoly: Point[],
+): { rms: number; max: number } {
+  let sumSq = 0;
+  let maxD = 0;
+  const total = aSamples.length + bSamples.length;
+  for (const p of aSamples) {
+    let bestSq = Infinity;
+    for (let i = 0; i < bPoly.length; i++) {
+      const dSq = pointToSegmentDistSqLocal(p, bPoly[i], bPoly[(i + 1) % bPoly.length]);
+      if (dSq < bestSq) bestSq = dSq;
+    }
+    sumSq += bestSq;
+    const d = Math.sqrt(bestSq);
+    if (d > maxD) maxD = d;
+  }
+  for (const p of bSamples) {
+    let bestSq = Infinity;
+    for (let i = 0; i < aPoly.length; i++) {
+      const dSq = pointToSegmentDistSqLocal(p, aPoly[i], aPoly[(i + 1) % aPoly.length]);
+      if (dSq < bestSq) bestSq = dSq;
+    }
+    sumSq += bestSq;
+    const d = Math.sqrt(bestSq);
+    if (d > maxD) maxD = d;
+  }
+  return {
+    rms: Math.sqrt(sumSq / Math.max(1, total)),
+    max: maxD,
+  };
+}
+
+/**
+ * Guarded Repeated-Shape Normalization:
+ * Clusters closed pattern polygons that match under rigid 2D translation + continuous rotation
+ * with verified uniform scale, area/compactness agreement, and tight RMS/Hausdorff contour error.
+ * Never forces replacements on mismatched geometry.
+ */
+export function normalizeRepeatedShapes(
+  polys: Point[][],
+  options: NormalizeRepeatedShapesOptions = {},
+): NormalizeRepeatedShapesResult {
+  const out = polys.map((pts) => pts.map((p) => ({ x: p.x, y: p.y })));
+  if (out.length < 2) {
+    return { polys: out, clusterCount: 0, replacedCount: 0 };
+  }
+
+  const upscaleFactor = options.upscaleFactor ?? 1.0;
+  const SAMPLE_N = 64;
+
+  interface ShapeDescriptor {
+    idx: number;
+    pts: Point[];
+    samples: Point[];
+    centered: Point[];
+    cx: number;
+    cy: number;
+    area: number;
+    signedArea: number;
+    perim: number;
+    compactness: number;
+    charRad: number;
+    lenMajor: number;
+    lenMinor: number;
+  }
+
+  const descs: Array<ShapeDescriptor | null> = out.map((pts, idx) => {
+    if (pts.length < 3) return null;
+    const signedArea = signedPolygonArea(pts);
+    const area = Math.abs(signedArea);
+    let perim = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      perim += Math.hypot(b.x - a.x, b.y - a.y);
+    }
+    if (area < 4 || perim < 6) return null;
+
+    const samples = resampleClosedPolygonUniform(pts, SAMPLE_N);
+    let cx = 0;
+    let cy = 0;
+    for (const p of samples) {
+      cx += p.x;
+      cy += p.y;
+    }
+    cx /= SAMPLE_N;
+    cy /= SAMPLE_N;
+
+    const centered = samples.map((p) => ({ x: p.x - cx, y: p.y - cy }));
+    let cxx = 0;
+    let cyy = 0;
+    let cxy = 0;
+    for (const p of centered) {
+      cxx += p.x * p.x;
+      cyy += p.y * p.y;
+      cxy += p.x * p.y;
+    }
+    const ang = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const ux = Math.cos(ang);
+    const uy = Math.sin(ang);
+    const vx = -uy;
+    const vy = ux;
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (const p of centered) {
+      const u = p.x * ux + p.y * uy;
+      const v = p.x * vx + p.y * vy;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    const eU = maxU - minU;
+    const eV = maxV - minV;
+
+    return {
+      idx,
+      pts,
+      samples,
+      centered,
+      cx,
+      cy,
+      area,
+      signedArea,
+      perim,
+      compactness: (4 * Math.PI * area) / Math.max(1e-6, perim * perim),
+      charRad: Math.sqrt(area / Math.PI),
+      lenMajor: Math.max(eU, eV),
+      lenMinor: Math.min(eU, eV),
+    };
+  });
+
+  const findBestRigidAlignment = (
+    src: ShapeDescriptor,
+    ref: ShapeDescriptor,
+  ): { cosA: number; sinA: number; dx: number; dy: number; rms: number; max: number } | null => {
+    const areaRatio = Math.min(src.area, ref.area) / Math.max(src.area, ref.area);
+    const perimRatio = Math.min(src.perim, ref.perim) / Math.max(src.perim, ref.perim);
+    const majorRatio = Math.min(src.lenMajor, ref.lenMajor) / Math.max(src.lenMajor, ref.lenMajor);
+    const minorRatio = Math.min(src.lenMinor, ref.lenMinor) / Math.max(src.lenMinor, ref.lenMinor);
+    if (
+      areaRatio < 0.88 ||
+      perimRatio < 0.9 ||
+      majorRatio < 0.9 ||
+      minorRatio < 0.9 ||
+      Math.abs(src.compactness - ref.compactness) > 0.08
+    ) {
+      return null;
+    }
+
+    const srcSameSign =
+      (src.signedArea >= 0 && ref.signedArea >= 0) || (src.signedArea < 0 && ref.signedArea < 0);
+    const srcCentered = srcSameSign ? src.centered : [...src.centered].reverse();
+
+    let bestScore = Infinity;
+    let bestCos = 1;
+    let bestSin = 0;
+
+    // 2D Procrustes closed-form rotation across cyclic shifts
+    for (let shift = 0; shift < SAMPLE_N; shift += 2) {
+      let a = 0;
+      let b = 0;
+      for (let k = 0; k < SAMPLE_N; k++) {
+        const p = srcCentered[(k + shift) % SAMPLE_N];
+        const q = ref.centered[k];
+        a += p.x * q.x + p.y * q.y;
+        b += p.x * q.y - p.y * q.x;
+      }
+      const norm = Math.hypot(a, b);
+      if (norm < 1e-8) continue;
+      const cosA = a / norm;
+      const sinA = b / norm;
+      let errSum = 0;
+      for (let k = 0; k < SAMPLE_N; k += 2) {
+        const p = srcCentered[(k + shift) % SAMPLE_N];
+        const q = ref.centered[k];
+        const rx = cosA * p.x - sinA * p.y - q.x;
+        const ry = sinA * p.x + cosA * p.y - q.y;
+        errSum += rx * rx + ry * ry;
+      }
+      if (errSum < bestScore) {
+        bestScore = errSum;
+        bestCos = cosA;
+        bestSin = sinA;
+      }
+    }
+
+    // Refine at +1/-1 neighbor shifts around best coarse match
+    const refRmsLim = options.maxRmsPx ?? Math.max(1.8 * upscaleFactor, ref.charRad * 0.055);
+    const refMaxLim = options.maxHausdorffPx ?? Math.max(3.2 * upscaleFactor, ref.charRad * 0.12);
+
+    const alignedSamples = src.samples.map((p) => {
+      const x0 = p.x - src.cx;
+      const y0 = p.y - src.cy;
+      return {
+        x: bestCos * x0 - bestSin * y0 + ref.cx,
+        y: bestSin * x0 + bestCos * y0 + ref.cy,
+      };
+    });
+    const alignedPts = src.pts.map((p) => {
+      const x0 = p.x - src.cx;
+      const y0 = p.y - src.cy;
+      return {
+        x: bestCos * x0 - bestSin * y0 + ref.cx,
+        y: bestSin * x0 + bestCos * y0 + ref.cy,
+      };
+    });
+
+    const err = measureSymmetricPolyError(alignedSamples, alignedPts, ref.samples, ref.pts);
+    if (err.rms > refRmsLim || err.max > refMaxLim) {
+      return null;
+    }
+
+    // Return inverse rigid transform mapping ref -> src (since alignment above mapped src -> ref by R)
+    // R^T has cos = bestCos, sin = -bestSin
+    return {
+      cosA: bestCos,
+      sinA: -bestSin,
+      dx: src.cx,
+      dy: src.cy,
+      rms: err.rms,
+      max: err.max,
+    };
+  };
+
+  const assigned = new Array<boolean>(out.length).fill(false);
+  let clusterCount = 0;
+  let replacedCount = 0;
+
+  for (let i = 0; i < descs.length; i++) {
+    const seed = descs[i];
+    if (!seed || assigned[i]) continue;
+
+    const cluster: Array<{
+      desc: ShapeDescriptor;
+      cosToMember: number;
+      sinToMember: number;
+    }> = [{ desc: seed, cosToMember: 1, sinToMember: 0 }];
+
+    for (let j = i + 1; j < descs.length; j++) {
+      const cand = descs[j];
+      if (!cand || assigned[j]) continue;
+      const hit = findBestRigidAlignment(cand, seed);
+      if (hit) {
+        cluster.push({ desc: cand, cosToMember: hit.cosA, sinToMember: hit.sinA });
+      }
+    }
+
+    if (cluster.length < 2) continue;
+
+    // Canonical template: choose member with minimal vertex count (cleanest simplified CAD corners) and smallest error
+    let bestRep = cluster[0];
+    for (const m of cluster) {
+      if (
+        m.desc.pts.length < bestRep.desc.pts.length ||
+        (m.desc.pts.length === bestRep.desc.pts.length && m.desc.idx < bestRep.desc.idx)
+      ) {
+        bestRep = m;
+      }
+    }
+
+    clusterCount++;
+    for (const m of cluster) assigned[m.desc.idx] = true;
+
+    const repPts = bestRep.desc.pts;
+    const repSamples = bestRep.desc.samples;
+    const repCx = bestRep.desc.cx;
+    const repCy = bestRep.desc.cy;
+
+    // Transform canonical representative onto every verified member and double-check residual before committing
+    for (const m of cluster) {
+      if (m.desc.idx === bestRep.desc.idx) continue;
+      const cand = m.desc;
+      // Rotate from bestRep -> seed -> cand: R(seed->cand) * R(rep->seed)
+      // Since seed->bestRep is bestRep.cosToMember / bestRep.sinToMember, rep->seed is its transpose
+      const c1 = bestRep.cosToMember;
+      const s1 = -bestRep.sinToMember;
+      const c2 = m.cosToMember;
+      const s2 = m.sinToMember;
+      const cosNet = c2 * c1 - s2 * s1;
+      const sinNet = s2 * c1 + c2 * s1;
+
+      let mapped = repPts.map((p) => {
+        const x0 = p.x - repCx;
+        const y0 = p.y - repCy;
+        return {
+          x: cosNet * x0 - sinNet * y0 + cand.cx,
+          y: sinNet * x0 + cosNet * y0 + cand.cy,
+        };
+      });
+      if (Math.abs(cand.signedArea) > 1e-6) {
+        mapped = ensureWindingOrder(mapped, cand.signedArea < 0 ? 'ccw' : 'cw');
+      }
+      const mappedSamples = repSamples.map((p) => {
+        const x0 = p.x - repCx;
+        const y0 = p.y - repCy;
+        return {
+          x: cosNet * x0 - sinNet * y0 + cand.cx,
+          y: sinNet * x0 + cosNet * y0 + cand.cy,
+        };
+      });
+
+      const verifyRmsLim = options.maxRmsPx ?? Math.max(1.8 * upscaleFactor, cand.charRad * 0.055);
+      const verifyMaxLim = options.maxHausdorffPx ?? Math.max(3.2 * upscaleFactor, cand.charRad * 0.12);
+      const checkErr = measureSymmetricPolyError(mappedSamples, mapped, cand.samples, cand.pts);
+      if (checkErr.rms <= verifyRmsLim && checkErr.max <= verifyMaxLim) {
+        out[cand.idx] = mapped;
+        replacedCount++;
+      }
+    }
+  }
+
+  return { polys: out, clusterCount, replacedCount };
+}
+
 
 
 

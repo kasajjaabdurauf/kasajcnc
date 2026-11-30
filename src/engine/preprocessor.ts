@@ -977,7 +977,8 @@ export function preprocessForCnc(
   let upscaledGray: Float32Array;
 
   if (longest < targetLongestPx) {
-    upscaleFactor = Math.max(1, Math.min(2, maxUpscaledPx / longest));
+    const maxAllowedUpscale = longest < 450 ? Math.min(4, 1000 / Math.max(1, longest)) : 2;
+    upscaleFactor = Math.max(1, Math.min(maxAllowedUpscale, maxUpscaledPx / longest));
     width = Math.max(1, Math.round(origW * upscaleFactor));
     height = Math.max(1, Math.round(origH * upscaleFactor));
     upscaledGray =

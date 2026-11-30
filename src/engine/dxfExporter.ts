@@ -1,5 +1,7 @@
 import { CncCircle, CncLayerName, CncPath, Point } from './types';
 
+export type DxfVersion = 'R14' | 'R12' | 'R2010';
+
 interface ParsedLayerGeometry {
   layerName: 'OUTER_CUT' | 'INNER_POCKET' | 'ETCH_SCORE';
   aciColor: number;
@@ -43,27 +45,22 @@ function svgArcToDxfArc(
   const my = (y1 + y2) * 0.5;
   const h = Math.sqrt(Math.max(0, r * r - (chord * 0.5) * (chord * 0.5)));
 
-  // Unit perpendicular in SVG Y-down coords
   const nx = -dy / chord;
   const ny = dx / chord;
 
-  // Choose center side matching SVG largeArcFlag & sweepFlag
   const c1 = { x: mx + h * nx, y: my + h * ny };
   const c2 = { x: mx - h * nx, y: my - h * ny };
   const cross1 = (x1 - c1.x) * (y2 - c1.y) - (y1 - c1.y) * (x2 - c1.x);
-  // In SVG Y-down, sweepFlag==1 means positive cross product when largeArcFlag==0
-  const pickC1 = largeArcFlag === 0 ? (sweepFlag === 1 ? cross1 > 0 : cross1 < 0) : (sweepFlag === 1 ? cross1 < 0 : cross1 > 0);
+  const pickC1 =
+    largeArcFlag === 0 ? (sweepFlag === 1 ? cross1 > 0 : cross1 < 0) : sweepFlag === 1 ? cross1 < 0 : cross1 > 0;
   const centerSvg = pickC1 ? c1 : c2;
 
-  // Flip Y to CAD Y-up coordinates
   const cx = centerSvg.x;
   const cy = heightMm - centerSvg.y;
   const a1 = (Math.atan2(heightMm - y1 - cy, x1 - cx) * 180) / Math.PI;
   const a2 = (Math.atan2(heightMm - y2 - cy, x2 - cx) * 180) / Math.PI;
   const norm = (deg: number) => ((deg % 360) + 360) % 360;
 
-  // DXF ARC always sweeps CCW from startAngle to endAngle in Y-up coords.
-  // SVG sweepFlag=1 (CW in Y-down) maps to CCW in Y-up!
   const startAngle = sweepFlag === 1 ? norm(a1) : norm(a2);
   const endAngle = sweepFlag === 1 ? norm(a2) : norm(a1);
   return { cx, cy, r, startAngle, endAngle };
@@ -74,18 +71,18 @@ function fmtDxf(val: number): string {
   return (Object.is(rounded, -0) ? 0 : rounded).toFixed(4);
 }
 
-/**
- * Generates an AutoCAD R2010-compatible ASCII DXF string in millimeters ($INSUNITS = 4)
- * with semantic CAM layers (`OUTER_CUT`, `INNER_POCKET`, `ETCH_SCORE`) and native
- * `CIRCLE`, `ARC`, `LINE`, and closed `LWPOLYLINE` entities.
- */
 function readAttr(attrs: string, name: string): string | null {
   const re = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, 'i');
   const m = attrs.match(re);
   return m ? m[1] : null;
 }
 
-export function exportCncSvgToDxf(svgXml: string): string {
+/**
+ * Generates an industrial AutoCAD R12/R14/R2010-compatible ASCII DXF string in millimeters ($INSUNITS = 4)
+ * with color-coded CAM layers (`OUTER_CUT`, `INNER_POCKET`, `ETCH_SCORE`), deduplicated segments,
+ * native `CIRCLE` & `ARC` entities, and closed `LWPOLYLINE` / `POLYLINE` contours.
+ */
+export function exportCncSvgToDxf(svgXml: string, version: DxfVersion = 'R14'): string {
   const svgTagMatch = svgXml.match(/<svg\b([^>]*)>/i);
   if (!svgTagMatch) {
     throw new Error('Cannot export DXF: invalid SVG document.');
@@ -94,6 +91,8 @@ export function exportCncSvgToDxf(svgXml: string): string {
   const vbAttr = readAttr(svgTagMatch[1], 'viewBox') || '0 0 100 100';
   const vbParts = vbAttr.trim().split(/\s+/).map(Number);
   const heightMm = vbParts[3] || 100;
+
+  const acadVer = version === 'R12' ? 'AC1009' : version === 'R2010' ? 'AC1024' : 'AC1014';
 
   const layersMap = new Map<string, ParsedLayerGeometry>([
     ['OUTER_CUT', { layerName: 'OUTER_CUT', aciColor: 1, circles: [], paths: [] }],
@@ -133,8 +132,26 @@ export function exportCncSvgToDxf(svgXml: string): string {
   }
 
   const entities: string[] = [];
+  const seenSegs = new Set<string>();
+  const seenCircles = new Set<string>();
+
+  const isDupSeg = (layer: string, x1: number, y1: number, x2: number, y2: number): boolean => {
+    const ax = Math.round(x1 * 100);
+    const ay = Math.round(y1 * 100);
+    const bx = Math.round(x2 * 100);
+    const by = Math.round(y2 * 100);
+    const key =
+      ax < bx || (ax === bx && ay <= by)
+        ? `${layer}:${ax}:${ay}-${bx}:${by}`
+        : `${layer}:${bx}:${by}-${ax}:${ay}`;
+    if (seenSegs.has(key)) return true;
+    seenSegs.add(key);
+    return false;
+  };
 
   const emitLine = (layer: string, x1: number, y1: number, x2: number, y2: number) => {
+    if (Math.hypot(x2 - x1, y2 - y1) < 1e-5) return;
+    if (isDupSeg(layer, x1, y1, x2, y2)) return;
     entities.push(
       '0', 'LINE',
       '8', layer,
@@ -145,8 +162,16 @@ export function exportCncSvgToDxf(svgXml: string): string {
     );
   };
 
-  const emitLwPolyline = (layer: string, pts: Point[], closed: boolean) => {
+  const emitPolyline = (layer: string, pts: Point[], closed: boolean) => {
     if (pts.length < 2) return;
+    if (version === 'R12') {
+      entities.push('0', 'POLYLINE', '8', layer, '66', '1', '70', closed ? '1' : '0');
+      for (const pt of pts) {
+        entities.push('0', 'VERTEX', '8', layer, '10', fmtDxf(pt.x), '20', fmtDxf(heightMm - pt.y));
+      }
+      entities.push('0', 'SEQEND');
+      return;
+    }
     entities.push(
       '0', 'LWPOLYLINE',
       '8', layer,
@@ -160,6 +185,9 @@ export function exportCncSvgToDxf(svgXml: string): string {
 
   for (const bucket of layersMap.values()) {
     for (const c of bucket.circles) {
+      const cKey = `${bucket.layerName}:${Math.round(c.cx * 100)}:${Math.round(c.cy * 100)}:${Math.round(c.r * 100)}`;
+      if (seenCircles.has(cKey)) continue;
+      seenCircles.add(cKey);
       entities.push(
         '0', 'CIRCLE',
         '8', bucket.layerName,
@@ -188,7 +216,7 @@ export function exportCncSvgToDxf(svgXml: string): string {
           if (polyPts.length === 2 && !closed) {
             emitLine(bucket.layerName, polyPts[0].x, polyPts[0].y, polyPts[1].x, polyPts[1].y);
           } else {
-            emitLwPolyline(bucket.layerName, polyPts, closed);
+            emitPolyline(bucket.layerName, polyPts, closed);
           }
         }
         polyPts = [];
@@ -333,7 +361,7 @@ export function exportCncSvgToDxf(svgXml: string): string {
     '0', 'SECTION',
     '2', 'HEADER',
     '9', '$ACADVER',
-    '1', 'AC1024',
+    '1', acadVer,
     '9', '$INSUNITS',
     '70', '4',
     '0', 'ENDSEC',
