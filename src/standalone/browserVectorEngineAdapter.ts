@@ -1,4 +1,4 @@
-import { exportCncSvgToDxf } from '../engine/dxfExporter';
+import { exportCncSvgToDxf, exportVectorDocumentToDxf } from '../engine/dxfExporter';
 import {
   buildExportFilename,
   ExportViewId,
@@ -38,7 +38,7 @@ export class VectorForgeBrowserAdapter {
       _skipDualView: false,
     });
 
-    const dxf = exportCncSvgToDxf(res.svg);
+    const dxf = res.document ? exportVectorDocumentToDxf(res.document) : exportCncSvgToDxf(res.svg);
     const dxfBytes = new TextEncoder().encode(dxf).byteLength;
 
     const telemetry: VectorTelemetry = {
@@ -172,7 +172,9 @@ export function buildPackageViewExport(params: {
 
   if (ext === 'dxf') {
     return {
-      content: exportCncSvgToDxf(resolved.svg),
+      content: resolved.document
+        ? exportVectorDocumentToDxf(resolved.document)
+        : exportCncSvgToDxf(resolved.svg),
       filename,
       mimeType: 'application/dxf',
     };

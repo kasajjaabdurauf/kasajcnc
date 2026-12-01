@@ -1,5 +1,9 @@
 import { exportCamPlanToSvg, planSheetCamToolpath, SheetCamPlan } from '../engine/camToolpath';
-import { exportCamPlanToDxf, exportCncSvgToDxf } from '../engine/dxfExporter';
+import {
+  exportCamPlanToDxf,
+  exportCncSvgToDxf,
+  exportVectorDocumentToDxf,
+} from '../engine/dxfExporter';
 import {
   buildExportFilename,
   ExportViewId,
@@ -82,7 +86,9 @@ export function buildVectorForgePackData(params: {
     dimensions_confirmed_by_user: true,
   };
 
-  const primaryDxfBytes = exportCncSvgToDxf(result.svg).length;
+  const primaryDxfBytes = (
+    result.document ? exportVectorDocumentToDxf(result.document) : exportCncSvgToDxf(result.svg)
+  ).length;
 
   const telemetry: VectorTelemetry = {
     engine_name: 'VectorForge CAD Engine',
@@ -336,12 +342,24 @@ export async function generateVectorForgeFullPack(params: {
 
   const centerlineSvg = result.dualView?.available ? result.dualView.centerlineSvg : null;
   const contourSvg = result.dualView?.available ? result.dualView.contourSvg : null;
-  const centerlineDxf = centerlineSvg ? exportCncSvgToDxf(centerlineSvg) : null;
-  const contourDxf = contourSvg ? exportCncSvgToDxf(contourSvg) : null;
+  const centerlineDxf = result.dualView?.available
+    ? result.dualView.centerlineDocument
+      ? exportVectorDocumentToDxf(result.dualView.centerlineDocument)
+      : centerlineSvg
+        ? exportCncSvgToDxf(centerlineSvg)
+        : null
+    : null;
+  const contourDxf = result.dualView?.available
+    ? result.dualView.contourDocument
+      ? exportVectorDocumentToDxf(result.dualView.contourDocument)
+      : contourSvg
+        ? exportCncSvgToDxf(contourSvg)
+        : null
+    : null;
 
   const effectiveCamPlan =
     params.camPlan ??
-    planSheetCamToolpath(resolved.svg, {
+    planSheetCamToolpath(resolved.document ?? resolved.svg, {
       thicknessMm: specs.thicknessMm,
       kerfMm: specs.kerfMm,
     });

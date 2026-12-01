@@ -1,4 +1,11 @@
 import { CncVectorResult, DualViewMode } from './types';
+import {
+  buildVectorDocument,
+  GeometryEntity,
+  resolveWorldPrimitives,
+  serializeVectorDocumentToSvg,
+  VectorDocument,
+} from './vectorDocument';
 
 export type ExportViewId =
   | 'active'
@@ -16,6 +23,7 @@ export interface ExportViewOption {
 
 export interface ResolvedExportPayload {
   svg: string;
+  document?: VectorDocument;
   suffix: string;
   label: string;
 }
@@ -31,7 +39,70 @@ function readXmlAttr(attrs: string, name: string): string | null {
 }
 
 /**
- * Checks whether any `<g id="...">` matching `layerIds` contains drawable vector primitives.
+ * Checks whether a canonical `VectorDocument` contains any resolved primitives on the given layers.
+ */
+export function hasDocumentGeometryInLayers(
+  doc: VectorDocument | null | undefined,
+  layerIds: string[],
+): boolean {
+  if (!doc) return false;
+  const keepSet = new Set(layerIds);
+  return resolveWorldPrimitives(doc).some((ent) => keepSet.has(ent.layer));
+}
+
+/**
+ * Filters a canonical `VectorDocument` to keep only entities matching `keepLayerIds`
+ * (preserving referenced prototypes and groups without SVG XML string parsing).
+ */
+export function filterVectorDocumentLayers(
+  doc: VectorDocument,
+  keepLayerIds: string[],
+): VectorDocument {
+  const keepSet = new Set(keepLayerIds);
+  const keptEntities: GeometryEntity[] = [];
+  const referencedProtoIds = new Set<string>();
+  const referencedGroupChildIds = new Set<string>();
+
+  for (const ent of doc.entities) {
+    if (ent.parentId === '__proto__') continue;
+    if (ent.kind === 'instance') {
+      if (keepSet.has(ent.layer)) {
+        keptEntities.push(ent);
+        referencedProtoIds.add(ent.sourceId);
+      }
+    } else if (ent.kind === 'group') {
+      if (keepSet.has(ent.layer)) {
+        keptEntities.push(ent);
+        for (const cid of ent.childIds) referencedGroupChildIds.add(cid);
+      }
+    } else if (keepSet.has(ent.layer)) {
+      keptEntities.push(ent);
+    }
+  }
+
+  for (const ent of doc.entities) {
+    if (ent.parentId === '__proto__' && referencedProtoIds.has(ent.id)) {
+      keptEntities.push(ent);
+    } else if (
+      referencedGroupChildIds.has(ent.id) &&
+      !keptEntities.some((k) => k.id === ent.id)
+    ) {
+      keptEntities.push(ent);
+    }
+  }
+
+  return buildVectorDocument({
+    widthMm: doc.widthMm,
+    heightMm: doc.heightMm,
+    decimals: doc.decimals,
+    solidContour: doc.solidContour,
+    entities: keptEntities,
+    metadata: doc.metadata,
+  });
+}
+
+/**
+ * Checks whether any `<g id="...">` matching `layerIds` contains drawable vector primitives (fallback for legacy raw SVGs).
  */
 export function hasSvgGeometryInLayers(svgXml: string | null | undefined, layerIds: string[]): boolean {
   if (!svgXml) return false;
@@ -41,7 +112,7 @@ export function hasSvgGeometryInLayers(svgXml: string | null | undefined, layerI
   while ((match = groupRe.exec(svgXml)) !== null) {
     const gid = readXmlAttr(match[1], 'id');
     const body = match[2] ?? '';
-    if (gid && keepSet.has(gid) && /<(?:path|circle|line|polyline|polygon|rect)\b/i.test(body)) {
+    if (gid && keepSet.has(gid) && /<(?:path|circle|ellipse|line|polyline|polygon|rect)\b/i.test(body)) {
       return true;
     }
   }
@@ -49,8 +120,7 @@ export function hasSvgGeometryInLayers(svgXml: string | null | undefined, layerI
 }
 
 /**
- * Filters a VectorForge CNC SVG document so it contains only the requested `<g id="...">` layers
- * while keeping the XML declaration and exact millimeter `viewBox`/`width`/`height` attributes.
+ * Filters a raw SVG document by `<g id="...">` layers (used only when no canonical `VectorDocument` is attached).
  */
 export function filterCncSvgLayers(svgXml: string, keepLayerIds: string[]): string {
   if (!svgXml) return '';
@@ -100,6 +170,13 @@ export function getAvailableExportViews(
         : `Active (${result.dualView.defaultView === 'centerline' ? 'Centerline' : 'Contour'})`
     : 'Active View (All Layers)';
 
+  const primaryDoc =
+    result.dualView?.available && dualViewMode === 'contour'
+      ? (result.dualView.contourDocument ?? result.contourDocument)
+      : result.dualView?.available && dualViewMode === 'centerline'
+        ? (result.dualView.centerlineDocument ?? result.centerlineDocument)
+        : result.document;
+
   const primarySvg =
     result.dualView?.available && dualViewMode === 'contour'
       ? result.dualView.contourSvg
@@ -107,21 +184,31 @@ export function getAvailableExportViews(
         ? result.dualView.centerlineSvg
         : result.svg;
 
-  const hasOuter =
-    hasSvgGeometryInLayers(primarySvg, OUTER_LAYER_IDS) ||
-    hasSvgGeometryInLayers(result.svg, OUTER_LAYER_IDS);
-  const hasPockets =
-    hasSvgGeometryInLayers(primarySvg, POCKET_LAYER_IDS) ||
-    hasSvgGeometryInLayers(result.dualView?.contourSvg, POCKET_LAYER_IDS) ||
-    hasSvgGeometryInLayers(result.svg, POCKET_LAYER_IDS);
-  const hasScore =
-    hasSvgGeometryInLayers(result.dualView?.centerlineSvg, SCORE_LAYER_IDS) ||
-    hasSvgGeometryInLayers(result.centerlineSvg, SCORE_LAYER_IDS) ||
-    hasSvgGeometryInLayers(result.svg, SCORE_LAYER_IDS);
+  const hasOuter = primaryDoc || result.document
+    ? hasDocumentGeometryInLayers(primaryDoc, OUTER_LAYER_IDS) ||
+      hasDocumentGeometryInLayers(result.document, OUTER_LAYER_IDS)
+    : hasSvgGeometryInLayers(primarySvg, OUTER_LAYER_IDS) ||
+      hasSvgGeometryInLayers(result.svg, OUTER_LAYER_IDS);
+
+  const hasPockets = primaryDoc || result.document
+    ? hasDocumentGeometryInLayers(primaryDoc, POCKET_LAYER_IDS) ||
+      hasDocumentGeometryInLayers(result.dualView?.contourDocument ?? result.contourDocument, POCKET_LAYER_IDS) ||
+      hasDocumentGeometryInLayers(result.document, POCKET_LAYER_IDS)
+    : hasSvgGeometryInLayers(primarySvg, POCKET_LAYER_IDS) ||
+      hasSvgGeometryInLayers(result.dualView?.contourSvg, POCKET_LAYER_IDS) ||
+      hasSvgGeometryInLayers(result.svg, POCKET_LAYER_IDS);
+
+  const hasScore = primaryDoc || result.document
+    ? hasDocumentGeometryInLayers(result.dualView?.centerlineDocument ?? result.centerlineDocument, SCORE_LAYER_IDS) ||
+      hasDocumentGeometryInLayers(result.document, SCORE_LAYER_IDS)
+    : hasSvgGeometryInLayers(result.dualView?.centerlineSvg, SCORE_LAYER_IDS) ||
+      hasSvgGeometryInLayers(result.centerlineSvg, SCORE_LAYER_IDS) ||
+      hasSvgGeometryInLayers(result.svg, SCORE_LAYER_IDS);
 
   const hasContour =
     Boolean(result.dualView?.available) ||
     Boolean(result.contourSvg) ||
+    Boolean(result.contourDocument) ||
     result.resolvedMode !== 'cad_centerline';
 
   return [
@@ -143,6 +230,13 @@ export function resolveExportViewPayload(params: {
 }): ResolvedExportPayload {
   const { exportView, dualViewMode, result, getFallbackCenterlineSvg, getFallbackContourSvg } = params;
 
+  const activeBaseDoc =
+    result.dualView?.available && dualViewMode === 'centerline'
+      ? (result.dualView.centerlineDocument ?? result.centerlineDocument ?? result.document)
+      : result.dualView?.available && dualViewMode === 'contour'
+        ? (result.dualView.contourDocument ?? result.contourDocument ?? result.document)
+        : result.document;
+
   const activeBaseSvg =
     result.dualView?.available && dualViewMode === 'centerline'
       ? result.dualView.centerlineSvg
@@ -159,12 +253,17 @@ export function resolveExportViewPayload(params: {
           : '';
     return {
       svg: activeBaseSvg,
+      document: activeBaseDoc,
       suffix,
       label: 'Active View',
     };
   }
 
   if (exportView === 'centerline_only') {
+    const clDoc =
+      result.dualView?.centerlineDocument ??
+      result.centerlineDocument ??
+      (result.resolvedMode === 'cad_centerline' ? result.document : undefined);
     const clSvg =
       result.dualView?.centerlineSvg ??
       result.centerlineSvg ??
@@ -172,25 +271,45 @@ export function resolveExportViewPayload(params: {
       result.svg;
     return {
       svg: clSvg,
+      document: clDoc ?? undefined,
       suffix: 'centerline',
       label: 'Centerline View Only',
     };
   }
 
   if (exportView === 'contour_only') {
+    const ctDoc =
+      result.dualView?.contourDocument ??
+      result.contourDocument ??
+      (result.resolvedMode !== 'cad_centerline' && result.document
+        ? filterVectorDocumentLayers(result.document, [...OUTER_LAYER_IDS, ...POCKET_LAYER_IDS])
+        : undefined);
     const ctSvg =
       result.dualView?.contourSvg ??
       result.contourSvg ??
       (result.resolvedMode === 'cad_centerline' ? getFallbackContourSvg?.() : null) ??
-      filterCncSvgLayers(result.svg, [...OUTER_LAYER_IDS, ...POCKET_LAYER_IDS]);
+      (ctDoc ? serializeVectorDocumentToSvg(ctDoc) : filterCncSvgLayers(result.svg, [...OUTER_LAYER_IDS, ...POCKET_LAYER_IDS]));
     return {
       svg: ctSvg,
+      document: ctDoc ?? undefined,
       suffix: 'contour',
       label: 'Contour View Only',
     };
   }
 
   if (exportView === 'outer_only') {
+    if (activeBaseDoc || result.document) {
+      const sourceDoc = hasDocumentGeometryInLayers(activeBaseDoc, OUTER_LAYER_IDS)
+        ? activeBaseDoc!
+        : result.document!;
+      const filteredDoc = filterVectorDocumentLayers(sourceDoc, OUTER_LAYER_IDS);
+      return {
+        svg: serializeVectorDocumentToSvg(filteredDoc),
+        document: filteredDoc,
+        suffix: 'outer-perimeter',
+        label: 'Outer Perimeter Only',
+      };
+    }
     const sourceSvg = hasSvgGeometryInLayers(activeBaseSvg, OUTER_LAYER_IDS)
       ? activeBaseSvg
       : result.svg;
@@ -202,6 +321,21 @@ export function resolveExportViewPayload(params: {
   }
 
   if (exportView === 'pockets_only') {
+    if (activeBaseDoc || result.document) {
+      const contourDoc = result.dualView?.contourDocument ?? result.contourDocument;
+      const sourceDoc = hasDocumentGeometryInLayers(activeBaseDoc, POCKET_LAYER_IDS)
+        ? activeBaseDoc!
+        : hasDocumentGeometryInLayers(contourDoc, POCKET_LAYER_IDS)
+          ? contourDoc!
+          : result.document!;
+      const filteredDoc = filterVectorDocumentLayers(sourceDoc, POCKET_LAYER_IDS);
+      return {
+        svg: serializeVectorDocumentToSvg(filteredDoc),
+        document: filteredDoc,
+        suffix: 'inner-pockets',
+        label: 'Inner Pockets Only',
+      };
+    }
     const sourceSvg = hasSvgGeometryInLayers(activeBaseSvg, POCKET_LAYER_IDS)
       ? activeBaseSvg
       : hasSvgGeometryInLayers(result.dualView?.contourSvg, POCKET_LAYER_IDS)
@@ -211,6 +345,22 @@ export function resolveExportViewPayload(params: {
       svg: filterCncSvgLayers(sourceSvg, POCKET_LAYER_IDS),
       suffix: 'inner-pockets',
       label: 'Inner Pockets Only',
+    };
+  }
+
+  if (activeBaseDoc || result.document) {
+    const clDoc = result.dualView?.centerlineDocument ?? result.centerlineDocument;
+    const sourceDoc = hasDocumentGeometryInLayers(activeBaseDoc, SCORE_LAYER_IDS)
+      ? activeBaseDoc!
+      : hasDocumentGeometryInLayers(clDoc, SCORE_LAYER_IDS)
+        ? clDoc!
+        : result.document!;
+    const filteredDoc = filterVectorDocumentLayers(sourceDoc, SCORE_LAYER_IDS);
+    return {
+      svg: serializeVectorDocumentToSvg(filteredDoc),
+      document: filteredDoc,
+      suffix: 'score',
+      label: 'Score / Etch Only',
     };
   }
 

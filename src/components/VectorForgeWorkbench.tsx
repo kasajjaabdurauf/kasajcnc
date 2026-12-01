@@ -23,7 +23,7 @@ import {
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { triggerBlobDownload, triggerTextDownload } from '../api';
 import { CutOrderMode, exportCamPlanToSvg, planSheetCamToolpath } from '../engine/camToolpath';
-import { DxfVersion, exportCamPlanToDxf, exportCncSvgToDxf } from '../engine/dxfExporter';
+import { DxfVersion, exportCamPlanToDxf, exportCncSvgToDxf, exportVectorDocumentToDxf } from '../engine/dxfExporter';
 import {
   buildExportFilename,
   ExportViewId,
@@ -45,7 +45,6 @@ import {
   SheetMaterialId,
 } from '../engine/sheetMaterials';
 import { extractImageFileMetadata } from '../engine/sourcePipeline';
-import { extractAnchorNodesFromPathD } from '../engine/svgPostprocess';
 import {
   CncVectorResult,
   ContourFilterMode,
@@ -56,6 +55,11 @@ import {
   SourceRasterMetadata,
   SymmetryMode,
 } from '../engine/types';
+import {
+  extractAnchorNodesFromDocument,
+  importSvgToVectorDocument,
+  VectorDocument,
+} from '../engine/vectorDocument';
 import { vectorizeCncRaster } from '../engine/vectorizer';
 import {
   buildVectorForgePackData,
@@ -79,33 +83,6 @@ interface VectorForgeWorkbenchProps {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onExitToTechDraw: () => void;
-}
-
-function extractOverlayAnchorNodes(svgXml: string): Array<{ x: number; y: number }> {
-  const nodes: Array<{ x: number; y: number }> = [];
-  const dMatches = svgXml.matchAll(/\bd="([^"]+)"/g);
-  for (const m of dMatches) {
-    const pts = extractAnchorNodesFromPathD(m[1], 0.04);
-    for (const pt of pts) {
-      if (nodes.length >= 1200) return nodes;
-      nodes.push(pt);
-    }
-  }
-  const circleCenters: Array<{ x: number; y: number }> = [];
-  const circleMatches = svgXml.matchAll(/<circle\b[^>]*>/gi);
-  for (const cm of circleMatches) {
-    const tag = cm[0];
-    const cxM = tag.match(/\bcx="([^"]+)"/i);
-    const cyM = tag.match(/\bcy="([^"]+)"/i);
-    if (!cxM || !cyM) continue;
-    const x = parseFloat(cxM[1]);
-    const y = parseFloat(cyM[1]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-    if (circleCenters.some((c) => Math.hypot(c.x - x, c.y - y) < 0.04)) continue;
-    circleCenters.push({ x, y });
-    if (nodes.length < 1200) nodes.push({ x, y });
-  }
-  return nodes;
 }
 
 async function fileToRasterBuffer(file: File): Promise<{
@@ -416,6 +393,19 @@ export function VectorForgeWorkbench({
     return result.svg;
   }, [result, dualViewMode]);
 
+  const activeDocument = useMemo(() => {
+    if (!result) return null;
+    if (result.dualView?.available) {
+      if (dualViewMode === 'centerline') {
+        return result.dualView.centerlineDocument ?? result.centerlineDocument ?? result.document ?? null;
+      }
+      if (dualViewMode === 'contour') {
+        return result.dualView.contourDocument ?? result.contourDocument ?? result.document ?? null;
+      }
+    }
+    return result.document ?? null;
+  }, [result, dualViewMode]);
+
   const resolvedExport = useMemo(() => {
     if (!result) return null;
     return resolveExportViewPayload({
@@ -427,7 +417,7 @@ export function VectorForgeWorkbench({
 
   const camPlan = useMemo(() => {
     if (!resolvedExport) return null;
-    return planSheetCamToolpath(resolvedExport.svg, {
+    return planSheetCamToolpath(resolvedExport.document ?? resolvedExport.svg, {
       materialId,
       thicknessMm,
       machineId,
@@ -588,7 +578,9 @@ export function VectorForgeWorkbench({
     } else {
       const dxf = camPlan
         ? exportCamPlanToDxf(camPlan, dxfVersion)
-        : exportCncSvgToDxf(resolvedExport.svg, dxfVersion);
+        : resolvedExport.document
+          ? exportVectorDocumentToDxf(resolvedExport.document, dxfVersion)
+          : exportCncSvgToDxf(resolvedExport.svg, dxfVersion);
       triggerTextDownload(dxf, filename, 'application/dxf');
     }
   };
@@ -597,6 +589,7 @@ export function VectorForgeWorkbench({
     svgXml: string,
     suffix: string,
     ext: 'svg' | 'dxf',
+    doc?: VectorDocument | null,
   ) => {
     if (!result || !svgXml) return;
     const baseTitle = packTitle.trim() || sourceName;
@@ -604,7 +597,10 @@ export function VectorForgeWorkbench({
     if (ext === 'svg') {
       triggerTextDownload(svgXml, filename, 'image/svg+xml');
     } else {
-      triggerTextDownload(exportCncSvgToDxf(svgXml, dxfVersion), filename, 'application/dxf');
+      const dxf = doc
+        ? exportVectorDocumentToDxf(doc, dxfVersion)
+        : exportCncSvgToDxf(svgXml, dxfVersion);
+      triggerTextDownload(dxf, filename, 'application/dxf');
     }
   };
 
@@ -707,8 +703,9 @@ export function VectorForgeWorkbench({
 
   const anchorNodes = useMemo(() => {
     if (!showNodes || !activeSvg) return [];
-    return extractOverlayAnchorNodes(activeSvg);
-  }, [showNodes, activeSvg]);
+    const doc = activeDocument ?? importSvgToVectorDocument(activeSvg);
+    return extractAnchorNodesFromDocument(doc, 0.04, 1200);
+  }, [showNodes, activeSvg, activeDocument]);
 
   const layerToggleClasses = [
     !showOuter ? 'vf-hide-outer' : '',
@@ -1566,6 +1563,7 @@ export function VectorForgeWorkbench({
                             result.dualView!.centerlineSvg,
                             'centerline',
                             'svg',
+                            result.dualView!.centerlineDocument,
                           )
                         }
                         className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
@@ -1582,6 +1580,7 @@ export function VectorForgeWorkbench({
                             result.dualView!.centerlineSvg,
                             'centerline',
                             'dxf',
+                            result.dualView!.centerlineDocument,
                           )
                         }
                         className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
@@ -1609,6 +1608,7 @@ export function VectorForgeWorkbench({
                             result.dualView!.contourSvg,
                             'contour',
                             'svg',
+                            result.dualView!.contourDocument,
                           )
                         }
                         className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
@@ -1625,6 +1625,7 @@ export function VectorForgeWorkbench({
                             result.dualView!.contourSvg,
                             'contour',
                             'dxf',
+                            result.dualView!.contourDocument,
                           )
                         }
                         className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
@@ -1659,6 +1660,7 @@ export function VectorForgeWorkbench({
                           activeSvg,
                           result.dualView?.available ? dualViewMode : 'vector',
                           'svg',
+                          activeDocument,
                         )
                       }
                       className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
@@ -1675,6 +1677,7 @@ export function VectorForgeWorkbench({
                           activeSvg,
                           result.dualView?.available ? dualViewMode : 'vector',
                           'dxf',
+                          activeDocument,
                         )
                       }
                       className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"

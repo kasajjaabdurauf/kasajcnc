@@ -1,3 +1,5 @@
+import type { VectorDocument } from './vectorDocument';
+
 export interface RasterBuffer {
   width: number;
   height: number;
@@ -93,6 +95,8 @@ export interface DualViewPayload {
   defaultView: 'centerline' | 'contour';
   centerlineSvg: string;
   contourSvg: string;
+  centerlineDocument?: VectorDocument | null;
+  contourDocument?: VectorDocument | null;
 }
 
 // Tunable Master Engine thresholds
@@ -348,6 +352,9 @@ export interface CncVectorResult {
   centerlineSvg: string | null;
   contourSvg: string | null;
   dualView: DualViewPayload | null;
+  document?: VectorDocument;
+  centerlineDocument?: VectorDocument | null;
+  contourDocument?: VectorDocument | null;
   sourceDiagnostic?: SourceQualityDiagnostic;
   tilingSummary?: TilingSummary;
 }

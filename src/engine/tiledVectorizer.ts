@@ -1,10 +1,10 @@
-import { validateCamManufacturability } from './camValidator';
+import { validateCamManufacturabilityFromDocument } from './camValidator';
 import {
   buildGlobalAnalysisProxy,
   computeSourceQualityDiagnostic,
   cropRasterBuffer,
 } from './sourcePipeline';
-import { formatCoord, serializeCncSvg } from './svgPostprocess';
+import { formatCoord } from './svgPostprocess';
 import {
   CncCircle,
   CncLayerName,
@@ -21,6 +21,24 @@ import {
   TilingSummary,
   VectorizeOptions,
 } from './types';
+import {
+  buildVectorDocument,
+  CircleEntity,
+  CompoundPathEntity,
+  ContourEntity,
+  contourSegmentsToSvgD,
+  countDocumentPrimitives,
+  EntityBoundsMm,
+  GlyphEntity,
+  importSvgToVectorDocument,
+  offsetPrimitiveEntity,
+  PrimitiveGeometryEntity,
+  resolveWorldPrimitives,
+  sampleContourToPoints,
+  serializeVectorDocumentToSvg,
+  VectorDocument,
+  computePrimitiveBoundsMm,
+} from './vectorDocument';
 
 export interface TileRectPx {
   index: number;
@@ -44,6 +62,7 @@ export type TileVectorizeRunner = (
 
 /**
  * Offsets all absolute coordinates in an SVG path `d` string by `(dxMm, dyMm)`.
+ * Kept exported for external utilities; internal tiling uses canonical `offsetPrimitiveEntity`.
  */
 export function offsetSvgPathD(
   d: string,
@@ -168,13 +187,12 @@ interface ParsedSvgGeometry {
   centerlinePaths: CncPath[];
 }
 
-function readAttr(attrs: string, name: string): string | null {
-  const re = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, 'i');
-  const m = attrs.match(re);
-  return m ? m[1] : null;
-}
-
+/**
+ * Legacy SVG inspection helper retained for compatibility with external callers/tests.
+ * Delegates cleanly through `importSvgToVectorDocument`; never called inside the raster-to-vector pipeline.
+ */
 export function parseCncSvgGeometry(svgXml: string): ParsedSvgGeometry {
+  const doc = importSvgToVectorDocument(svgXml);
   const out: ParsedSvgGeometry = {
     outerCircles: [],
     outerPaths: [],
@@ -182,159 +200,69 @@ export function parseCncSvgGeometry(svgXml: string): ParsedSvgGeometry {
     pocketPaths: [],
     centerlinePaths: [],
   };
-  const groupRe = /<g\b([^>]*)>([\s\S]*?)<\/g>/gi;
-  let gMatch: RegExpExecArray | null;
-  while ((gMatch = groupRe.exec(svgXml)) !== null) {
-    const gid = (readAttr(gMatch[1], 'id') || 'outer_perimeter') as CncLayerName;
-    const gBody = gMatch[2];
-    const parentFill = readAttr(gMatch[1], 'fill');
-
-    const circleRe = /<circle\b([^>]*)\/?>/gi;
-    let cMatch: RegExpExecArray | null;
-    while ((cMatch = circleRe.exec(gBody)) !== null) {
-      const attrs = cMatch[1];
-      const cx = Number(readAttr(attrs, 'cx'));
-      const cy = Number(readAttr(attrs, 'cy'));
-      const r = Number(readAttr(attrs, 'r'));
-      if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(r) || r <= 0) continue;
-      const fill = readAttr(attrs, 'fill') ?? (parentFill && parentFill !== 'none' ? parentFill : undefined);
-      const dashed = Boolean(readAttr(attrs, 'stroke-dasharray'));
-      const c: CncCircle = { cx, cy, r, layer: gid, ...(fill ? { fill } : {}), ...(dashed ? { dashed: true } : {}) };
+  for (const ent of resolveWorldPrimitives(doc)) {
+    const gid = ent.layer;
+    if (ent.kind === 'circle') {
+      const c: CncCircle = {
+        cx: ent.cx,
+        cy: ent.cy,
+        r: ent.r,
+        layer: gid,
+        ...(ent.manufacturing.fill ? { fill: ent.manufacturing.fill } : {}),
+        ...(ent.manufacturing.dashed ? { dashed: true } : {}),
+      };
       if (gid === 'inner_pockets' || gid === 'holes') out.pocketCircles.push(c);
       else out.outerCircles.push(c);
+      continue;
     }
 
-    const pathRe = /<path\b([^>]*)\/?>/gi;
-    let pMatch: RegExpExecArray | null;
-    while ((pMatch = pathRe.exec(gBody)) !== null) {
-      const attrs = pMatch[1];
-      const d = readAttr(attrs, 'd');
-      if (!d) continue;
-      const fill = readAttr(attrs, 'fill') ?? (parentFill && parentFill !== 'none' ? parentFill : undefined);
-      const fillRule = (readAttr(attrs, 'fill-rule') as 'evenodd' | 'nonzero' | null) ?? undefined;
-      const dashed = Boolean(readAttr(attrs, 'stroke-dasharray'));
-      const p: CncPath = {
-        d,
-        layer: gid,
-        ...(fill ? { fill } : {}),
-        ...(fillRule ? { fillRule } : {}),
-        ...(dashed ? { dashed: true } : {}),
-      };
-      if (gid === 'centerlines_score' || gid === 'centerlines' || gid === 'features') {
-        out.centerlinePaths.push(p);
-      } else if (gid === 'inner_pockets' || gid === 'holes') {
-        out.pocketPaths.push(p);
-      } else {
-        out.outerPaths.push(p);
-      }
+    let d = '';
+    if (ent.kind === 'contour') {
+      d = contourSegmentsToSvgD(ent.segments, ent.closed, doc.decimals);
+    } else if (ent.kind === 'compound_path' || ent.kind === 'glyph') {
+      d = ent.subpaths
+        .map((sp) => contourSegmentsToSvgD(sp.segments, sp.closed, doc.decimals))
+        .filter(Boolean)
+        .join(' ');
+    } else if (ent.kind === 'line') {
+      d = contourSegmentsToSvgD([{ kind: 'line', from: ent.from, to: ent.to }], false, doc.decimals);
+    } else if (ent.kind === 'circular_arc') {
+      d = contourSegmentsToSvgD(
+        [
+          {
+            kind: 'circular_arc',
+            from: ent.from,
+            to: ent.to,
+            cx: ent.cx,
+            cy: ent.cy,
+            r: ent.r,
+            largeArc: ent.largeArc,
+            sweep: ent.sweep,
+            startAngleRad: ent.startAngleRad,
+            endAngleRad: ent.endAngleRad,
+          },
+        ],
+        false,
+        doc.decimals,
+      );
+    }
+    if (!d) continue;
+    const p: CncPath = {
+      d,
+      layer: gid,
+      ...(ent.manufacturing.fill ? { fill: ent.manufacturing.fill } : {}),
+      ...(ent.manufacturing.fillRule ? { fillRule: ent.manufacturing.fillRule } : {}),
+      ...(ent.manufacturing.dashed ? { dashed: true } : {}),
+    };
+    if (gid === 'centerlines_score' || gid === 'centerlines' || gid === 'features') {
+      out.centerlinePaths.push(p);
+    } else if (gid === 'inner_pockets' || gid === 'holes') {
+      out.pocketPaths.push(p);
+    } else {
+      out.outerPaths.push(p);
     }
   }
   return out;
-}
-
-function samplePathBoundsMm(d: string): {
-  minX: number;
-  minY: number;
-  maxX: number;
-  maxY: number;
-  cx: number;
-  cy: number;
-  areaApprox: number;
-  isClosed: boolean;
-  pts: Point[];
-} {
-  const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?/g);
-  const pts: Point[] = [];
-  let isClosed = false;
-  if (tokens) {
-    let i = 0;
-    let cmd = '';
-    let cx = 0;
-    let cy = 0;
-    let sx = 0;
-    let sy = 0;
-    while (i < tokens.length) {
-      const t = tokens[i];
-      if (/^[a-zA-Z]$/.test(t)) {
-        cmd = t;
-        i++;
-        if (cmd === 'Z' || cmd === 'z') {
-          isClosed = true;
-          cx = sx;
-          cy = sy;
-        }
-        continue;
-      }
-      const uc = cmd.toUpperCase();
-      const rel = cmd === cmd.toLowerCase();
-      if (uc === 'M' || uc === 'L' || uc === 'T') {
-        cx = parseFloat(tokens[i++]) + (rel ? cx : 0);
-        cy = parseFloat(tokens[i++]) + (rel ? cy : 0);
-        if (uc === 'M') {
-          sx = cx;
-          sy = cy;
-          cmd = rel ? 'l' : 'L';
-        }
-        pts.push({ x: cx, y: cy });
-      } else if (uc === 'H') {
-        cx = parseFloat(tokens[i++]) + (rel ? cx : 0);
-        pts.push({ x: cx, y: cy });
-      } else if (uc === 'V') {
-        cy = parseFloat(tokens[i++]) + (rel ? cy : 0);
-        pts.push({ x: cx, y: cy });
-      } else if (uc === 'C') {
-        i += 4;
-        cx = parseFloat(tokens[i++]) + (rel ? cx : 0);
-        cy = parseFloat(tokens[i++]) + (rel ? cy : 0);
-        pts.push({ x: cx, y: cy });
-      } else if (uc === 'S' || uc === 'Q') {
-        i += 2;
-        cx = parseFloat(tokens[i++]) + (rel ? cx : 0);
-        cy = parseFloat(tokens[i++]) + (rel ? cy : 0);
-        pts.push({ x: cx, y: cy });
-      } else if (uc === 'A') {
-        i += 5;
-        cx = parseFloat(tokens[i++]) + (rel ? cx : 0);
-        cy = parseFloat(tokens[i++]) + (rel ? cy : 0);
-        pts.push({ x: cx, y: cy });
-      } else {
-        i++;
-      }
-    }
-  }
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const p of pts) {
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
-  }
-  if (!Number.isFinite(minX)) {
-    minX = 0;
-    minY = 0;
-    maxX = 0;
-    maxY = 0;
-  }
-  let area = 0;
-  for (let k = 0; k < pts.length; k++) {
-    const a = pts[k];
-    const b = pts[(k + 1) % Math.max(1, pts.length)];
-    area += a.x * b.y - b.x * a.y;
-  }
-  return {
-    minX,
-    minY,
-    maxX,
-    maxY,
-    cx: (minX + maxX) * 0.5,
-    cy: (minY + maxY) * 0.5,
-    areaApprox: Math.abs(area) * 0.5,
-    isClosed,
-    pts,
-  };
 }
 
 /**
@@ -432,10 +360,70 @@ function touchesClippedTileBorderMm(
   return false;
 }
 
+function isCenterlineLayer(layer: CncLayerName): boolean {
+  return layer === 'centerlines_score' || layer === 'centerlines' || layer === 'features';
+}
+
+function sampleEntityPolyPoints(ent: PrimitiveGeometryEntity): Point[] {
+  if (ent.kind === 'contour') {
+    return sampleContourToPoints(ent, 12);
+  }
+  if (ent.kind === 'compound_path' || ent.kind === 'glyph') {
+    return ent.subpaths.length > 0 ? sampleContourToPoints(ent.subpaths[0], 12) : [];
+  }
+  if (ent.kind === 'line') {
+    return [ent.from, ent.to];
+  }
+  if (ent.kind === 'circle') {
+    return [
+      { x: ent.cx, y: ent.cy },
+      { x: ent.cx + ent.r * 0.5, y: ent.cy },
+    ];
+  }
+  return [];
+}
+
+function withEntityLayer(
+  ent: PrimitiveGeometryEntity,
+  layer: CncLayerName,
+): PrimitiveGeometryEntity {
+  const opType =
+    layer === 'outer_perimeter' || layer === 'outer_profile'
+      ? 'cut_outer'
+      : layer === 'inner_pockets' || layer === 'holes'
+        ? 'cut_inner'
+        : 'score';
+  const kerfSide = opType === 'cut_outer' ? 'outside' : opType === 'cut_inner' ? 'inside' : 'center';
+  const role =
+    ent.semantic?.isTypography
+      ? 'typography'
+      : layer === 'outer_perimeter' || layer === 'outer_profile'
+        ? 'outer_boundary'
+        : layer === 'inner_pockets' || layer === 'holes'
+          ? ent.kind === 'circle'
+            ? 'hole'
+            : 'inner_pocket'
+          : 'score';
+  return {
+    ...ent,
+    layer,
+    semantic: {
+      ...ent.semantic,
+      role,
+    },
+    manufacturing: {
+      ...ent.manufacturing,
+      layer,
+      operationType: opType,
+      kerfSide,
+    },
+  };
+}
+
 /**
  * Processes oversized native rasters (> maxDirectPx) via overlapping native-resolution tiles
- * guided by a fast global analysis proxy, keeping global mm coordinates, eliminating tile-cut
- * artifacts, deduplicating overlap geometry, and retaining spanning global perimeters seamlessly.
+ * guided by a fast global analysis proxy, keeping canonical `VectorDocument` coordinates in mm,
+ * eliminating tile-cut artifacts, deduplicating overlap geometry, and retaining spanning perimeters seamlessly.
  */
 export function vectorizeTiledNative(params: {
   source: RasterBuffer;
@@ -494,19 +482,25 @@ export function vectorizeTiledNative(params: {
   };
 
   interface RankedCircle {
-    circle: CncCircle;
+    entity: CircleEntity;
     distToTileCenter: number;
   }
-  interface RankedPath {
-    path: CncPath;
-    bounds: ReturnType<typeof samplePathBoundsMm>;
+  interface RankedClosed {
+    entity: ContourEntity | CompoundPathEntity | GlyphEntity;
+    bounds: EntityBoundsMm;
+    pts: Point[];
     distToTileCenter: number;
     fromProxySpan: boolean;
   }
+  interface RankedCenterline {
+    entity: PrimitiveGeometryEntity;
+    bounds: EntityBoundsMm;
+    distToTileCenter: number;
+  }
 
   const candidateCircles: RankedCircle[] = [];
-  const candidateClosedPaths: RankedPath[] = [];
-  const candidateCenterlines: RankedPath[] = [];
+  const candidateClosedPaths: RankedClosed[] = [];
+  const candidateCenterlines: RankedCenterline[] = [];
 
   let tileNoiseSum = 0;
   let lastPreprocessed: CncPreprocessResult = proxyResult.preprocessed;
@@ -528,73 +522,84 @@ export function vectorizeTiledNative(params: {
     lastPreprocessed = tileRes.preprocessed;
     tileNoiseSum += tileRes.filteredNoiseCount;
 
-    const parsed = parseCncSvgGeometry(tileRes.svg);
+    const tileDoc = tileRes.document ?? importSvgToVectorDocument(tileRes.svg);
+    const tilePrimitives = resolveWorldPrimitives(tileDoc);
 
-    for (const c of [...parsed.outerCircles, ...parsed.pocketCircles]) {
-      const gx = c.cx + dxMm;
-      const gy = c.cy + dyMm;
-      const bounds = { minX: gx - c.r, minY: gy - c.r, maxX: gx + c.r, maxY: gy + c.r };
-      if (touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm)) {
+    for (const ent of tilePrimitives) {
+      const globalEnt = offsetPrimitiveEntity(ent, dxMm, dyMm);
+      const bounds = computePrimitiveBoundsMm(globalEnt);
+
+      if (globalEnt.kind === 'circle') {
+        if (touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm)) {
+          continue;
+        }
+        candidateCircles.push({
+          entity: globalEnt,
+          distToTileCenter: tileSafeCenterDist(tile, globalEnt.cx, globalEnt.cy),
+        });
         continue;
       }
-      candidateCircles.push({
-        circle: { ...c, cx: gx, cy: gy },
-        distToTileCenter: tileSafeCenterDist(tile, gx, gy),
-      });
-    }
 
-    for (const p of [...parsed.outerPaths, ...parsed.pocketPaths]) {
-      const globalD = offsetSvgPathD(p.d, dxMm, dyMm, decimals);
-      const bounds = samplePathBoundsMm(globalD);
-      if (touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm)) {
+      if (isCenterlineLayer(globalEnt.layer)) {
+        if (
+          touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm) &&
+          Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) <
+            tileOverlapPx * globalScaleMm * 0.45
+        ) {
+          continue;
+        }
+        candidateCenterlines.push({
+          entity: globalEnt,
+          bounds,
+          distToTileCenter: tileSafeCenterDist(tile, bounds.cx, bounds.cy),
+        });
         continue;
       }
-      candidateClosedPaths.push({
-        path: { ...p, d: globalD },
-        bounds,
-        distToTileCenter: tileSafeCenterDist(tile, bounds.cx, bounds.cy),
-        fromProxySpan: false,
-      });
-    }
 
-    for (const cl of parsed.centerlinePaths) {
-      const globalD = offsetSvgPathD(cl.d, dxMm, dyMm, decimals);
-      const bounds = samplePathBoundsMm(globalD);
-      // Skip zero-length or tiny internal cut stubs touching clipped edge
       if (
-        touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm) &&
-        Math.max(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) < tileOverlapPx * globalScaleMm * 0.45
+        globalEnt.kind === 'contour' ||
+        globalEnt.kind === 'compound_path' ||
+        globalEnt.kind === 'glyph'
       ) {
-        continue;
+        if (touchesClippedTileBorderMm(bounds, tile, globalScaleMm, borderTolMm)) {
+          continue;
+        }
+        candidateClosedPaths.push({
+          entity: globalEnt,
+          bounds,
+          pts: sampleEntityPolyPoints(globalEnt),
+          distToTileCenter: tileSafeCenterDist(tile, bounds.cx, bounds.cy),
+          fromProxySpan: false,
+        });
       }
-      candidateCenterlines.push({
-        path: { ...cl, d: globalD },
-        bounds,
-        distToTileCenter: tileSafeCenterDist(tile, bounds.cx, bounds.cy),
-        fromProxySpan: false,
-      });
     }
   }
 
   // 3. Recover any spanning outer/large contours that exceeded single-tile dimensions from global proxy
-  const proxyGeom = parseCncSvgGeometry(proxyResult.svg);
+  const proxyDoc = proxyResult.document ?? importSvgToVectorDocument(proxyResult.svg);
+  const proxyPrimitives = resolveWorldPrimitives(proxyDoc);
   const spanThresholdMm = (tileSizePx - tileOverlapPx * 1.1) * globalScaleMm;
 
-  for (const c of [...proxyGeom.outerCircles, ...proxyGeom.pocketCircles]) {
-    if (c.r * 2 >= spanThresholdMm * 0.85) {
-      candidateCircles.push({ circle: c, distToTileCenter: Infinity });
-    }
-  }
-  for (const p of [...proxyGeom.outerPaths, ...proxyGeom.pocketPaths]) {
-    const b = samplePathBoundsMm(p.d);
-    const span = Math.max(b.maxX - b.minX, b.maxY - b.minY);
-    if (span >= spanThresholdMm * 0.72 || b.areaApprox >= (targetWidthMm * heightMm) * 0.25) {
-      candidateClosedPaths.push({
-        path: p,
-        bounds: b,
-        distToTileCenter: Infinity,
-        fromProxySpan: true,
-      });
+  for (const ent of proxyPrimitives) {
+    if (ent.kind === 'circle') {
+      if (ent.r * 2 >= spanThresholdMm * 0.85) {
+        candidateCircles.push({ entity: ent, distToTileCenter: Infinity });
+      }
+    } else if (
+      !isCenterlineLayer(ent.layer) &&
+      (ent.kind === 'contour' || ent.kind === 'compound_path' || ent.kind === 'glyph')
+    ) {
+      const b = computePrimitiveBoundsMm(ent);
+      const span = Math.max(b.maxX - b.minX, b.maxY - b.minY);
+      if (span >= spanThresholdMm * 0.72 || b.areaApprox >= targetWidthMm * heightMm * 0.25) {
+        candidateClosedPaths.push({
+          entity: ent,
+          bounds: b,
+          pts: sampleEntityPolyPoints(ent),
+          distToTileCenter: Infinity,
+          fromProxySpan: true,
+        });
+      }
     }
   }
 
@@ -606,21 +611,25 @@ export function vectorizeTiledNative(params: {
   const dedupeTolMm = Math.max(0.25, 3.0 * globalScaleMm);
   let deduplicatedContours = 0;
 
-  const finalCircles: CncCircle[] = [];
+  const finalCircles: CircleEntity[] = [];
   for (const item of candidateCircles) {
     const dup = finalCircles.some(
       (existing) =>
-        Math.hypot(existing.cx - item.circle.cx, existing.cy - item.circle.cy) <= dedupeTolMm &&
-        Math.abs(existing.r - item.circle.r) <= dedupeTolMm,
+        Math.hypot(existing.cx - item.entity.cx, existing.cy - item.entity.cy) <= dedupeTolMm &&
+        Math.abs(existing.r - item.entity.r) <= dedupeTolMm,
     );
     if (dup) {
       deduplicatedContours++;
       continue;
     }
-    finalCircles.push(item.circle);
+    finalCircles.push(item.entity);
   }
 
-  const finalClosed: Array<{ path: CncPath; bounds: ReturnType<typeof samplePathBoundsMm> }> = [];
+  const finalClosed: Array<{
+    entity: ContourEntity | CompoundPathEntity | GlyphEntity;
+    bounds: EntityBoundsMm;
+    pts: Point[];
+  }> = [];
   for (const item of candidateClosedPaths) {
     const bw = item.bounds.maxX - item.bounds.minX;
     const bh = item.bounds.maxY - item.bounds.minY;
@@ -638,10 +647,10 @@ export function vectorizeTiledNative(params: {
       deduplicatedContours++;
       continue;
     }
-    finalClosed.push({ path: item.path, bounds: item.bounds });
+    finalClosed.push({ entity: item.entity, bounds: item.bounds, pts: item.pts });
   }
 
-  const finalCenterlines: CncPath[] = [];
+  const finalCenterlines: PrimitiveGeometryEntity[] = [];
   const seenCl = new Set<string>();
   for (const item of candidateCenterlines) {
     const key = `${Math.round(item.bounds.cx * 4)}:${Math.round(item.bounds.cy * 4)}:${Math.round((item.bounds.maxX - item.bounds.minX) * 4)}:${Math.round((item.bounds.maxY - item.bounds.minY) * 4)}`;
@@ -650,15 +659,14 @@ export function vectorizeTiledNative(params: {
       continue;
     }
     seenCl.add(key);
-    finalCenterlines.push(item.path);
+    finalCenterlines.push(item.entity);
   }
 
   // 5. Recompute Global Containment Hierarchy across merged circles & closed paths
-  // (prevents interior pockets cropped into sub-tiles from retaining local outer_perimeter labels)
-  type ClosedEntity =
+  type ClosedHolder =
     | {
         kind: 'circle';
-        circle: CncCircle;
+        entity: CircleEntity;
         minX: number;
         minY: number;
         maxX: number;
@@ -670,7 +678,7 @@ export function vectorizeTiledNative(params: {
       }
     | {
         kind: 'path';
-        path: CncPath;
+        entity: ContourEntity | CompoundPathEntity | GlyphEntity;
         minX: number;
         minY: number;
         maxX: number;
@@ -681,10 +689,10 @@ export function vectorizeTiledNative(params: {
         pts: Point[];
       };
 
-  const closedEntities: ClosedEntity[] = [
-    ...finalCircles.map((c): ClosedEntity => ({
+  const closedEntities: ClosedHolder[] = [
+    ...finalCircles.map((c): ClosedHolder => ({
       kind: 'circle',
-      circle: c,
+      entity: c,
       minX: c.cx - c.r,
       minY: c.cy - c.r,
       maxX: c.cx + c.r,
@@ -697,9 +705,9 @@ export function vectorizeTiledNative(params: {
         { x: c.cx + c.r * 0.5, y: c.cy },
       ],
     })),
-    ...finalClosed.map(({ path, bounds }): ClosedEntity => ({
+    ...finalClosed.map(({ entity, bounds, pts }): ClosedHolder => ({
       kind: 'path',
-      path,
+      entity,
       minX: bounds.minX,
       minY: bounds.minY,
       maxX: bounds.maxX,
@@ -707,14 +715,14 @@ export function vectorizeTiledNative(params: {
       cx: bounds.cx,
       cy: bounds.cy,
       areaMm2: Math.max(bounds.areaApprox, (bounds.maxX - bounds.minX) * (bounds.maxY - bounds.minY) * 0.25),
-      pts: bounds.pts,
+      pts,
     })),
   ];
 
   closedEntities.sort((a, b) => b.areaMm2 - a.areaMm2);
   const bboxEps = Math.max(0.15, 1.5 * globalScaleMm);
 
-  const entityEnclosedBy = (inner: ClosedEntity, outer: ClosedEntity): boolean => {
+  const entityEnclosedBy = (inner: ClosedHolder, outer: ClosedHolder): boolean => {
     if (
       inner.minX < outer.minX - bboxEps ||
       inner.maxX > outer.maxX + bboxEps ||
@@ -736,7 +744,7 @@ export function vectorizeTiledNative(params: {
 
     if (outer.kind === 'circle') {
       return probes.some(
-        (p) => Math.hypot(p.x - outer.circle.cx, p.y - outer.circle.cy) < outer.circle.r,
+        (p) => Math.hypot(p.x - outer.entity.cx, p.y - outer.entity.cy) < outer.entity.r,
       );
     }
     if (outer.pts.length < 3) return false;
@@ -755,64 +763,60 @@ export function vectorizeTiledNative(params: {
     return probes.some((p) => pointInPoly(p, outer.pts));
   };
 
-  let outerCircles: CncCircle[] = [];
-  let pocketCircles: CncCircle[] = [];
-  let outerPaths: CncPath[] = [];
-  let pocketPaths: CncPath[] = [];
+  let outerEntities: PrimitiveGeometryEntity[] = [];
+  let pocketEntities: PrimitiveGeometryEntity[] = [];
 
   for (let i = 0; i < closedEntities.length; i++) {
-    const ent = closedEntities[i];
+    const item = closedEntities[i];
     let depth = 0;
     for (let j = 0; j < i; j++) {
-      if (entityEnclosedBy(ent, closedEntities[j])) {
+      if (entityEnclosedBy(item, closedEntities[j])) {
         depth++;
       }
     }
     const layer: CncLayerName = depth % 2 === 0 ? 'outer_perimeter' : 'inner_pockets';
-    if (ent.kind === 'circle') {
-      const c = { ...ent.circle, layer };
-      if (layer === 'outer_perimeter') outerCircles.push(c);
-      else pocketCircles.push(c);
-    } else {
-      const p = { ...ent.path, layer };
-      if (layer === 'outer_perimeter') outerPaths.push(p);
-      else pocketPaths.push(p);
-    }
+    const updated = withEntityLayer(item.entity, layer);
+    if (layer === 'outer_perimeter') outerEntities.push(updated);
+    else pocketEntities.push(updated);
   }
 
   const contourFilter = options.contourFilter ?? 'all';
   if (contourFilter === 'outer_only') {
-    pocketCircles = [];
-    pocketPaths = [];
+    pocketEntities = [];
   } else if (contourFilter === 'inner_only') {
-    outerCircles = [];
-    outerPaths = [];
+    outerEntities = [];
   }
+
+  const mergedEntities: PrimitiveGeometryEntity[] = [
+    ...outerEntities.map((e, idx) => ({ ...e, id: `tile-outer-${idx + 1}` })),
+    ...pocketEntities.map((e, idx) => ({ ...e, id: `tile-pocket-${idx + 1}` })),
+    ...finalCenterlines.map((e, idx) => ({ ...withEntityLayer(e, 'centerlines_score'), id: `tile-cl-${idx + 1}` })),
+  ];
 
   const widthMmRounded = Number(formatCoord(targetWidthMm, decimals));
   const heightMmRounded = Number(formatCoord(heightMm, decimals));
 
-  const svg = serializeCncSvg({
+  const document: VectorDocument = buildVectorDocument({
     widthMm: widthMmRounded,
     heightMm: heightMmRounded,
-    outerCircles,
-    outerPaths,
-    pocketCircles,
-    pocketPaths,
-    centerlinePaths: finalCenterlines,
     decimals,
+    solidContour: proxyDoc.solidContour,
+    entities: mergedEntities,
+    metadata: {
+      resolvedMode,
+      isLineArt: proxyResult.isLineArt,
+      hollowTextDetected: proxyResult.hollowTextDetected,
+      symmetryMode: options.symmetryMode ?? 'none',
+      tileRepeatApplied: false,
+      autoGridDetected: null,
+    },
   });
 
-  const allPaths = [...outerPaths, ...pocketPaths, ...finalCenterlines];
-  const lineCount = allPaths.reduce((s, p) => s + (p.d.match(/[LHV]/g)?.length ?? 0), 0);
-  const arcCount = allPaths.reduce((s, p) => s + (p.d.match(/A/g)?.length ?? 0), 0);
-  const bezierCount = allPaths.reduce((s, p) => s + (p.d.match(/C/g)?.length ?? 0), 0);
+  const svg = serializeVectorDocumentToSvg(document);
+  const counts = countDocumentPrimitives(document);
 
-  const validation = validateCamManufacturability({
-    outerCircles,
-    outerPaths,
-    pocketCircles,
-    pocketPaths,
+  const validation = validateCamManufacturabilityFromDocument({
+    document,
     kerfMm,
     minBridgeMm,
     minHoleMm,
@@ -874,33 +878,43 @@ export function vectorizeTiledNative(params: {
 
   let centerlineSvg: string | null = null;
   let contourSvg: string | null = null;
+  let centerlineDocument: VectorDocument | null = null;
+  let contourDocument: VectorDocument | null = null;
   let dualView: DualViewPayload | null = null;
 
   if (!options._skipDualView && !options.skipContourView && proxyResult.isLineArt && resolvedMode !== 'contour_logo') {
     if (resolvedMode === 'cad_centerline') {
       centerlineSvg = svg;
-      contourSvg = vectorizeTiledNative({
+      centerlineDocument = document;
+      const contourRes = vectorizeTiledNative({
         source,
         targetWidthMm,
         mode: 'polygonal_fretwork',
         options: { ...options, _skipDualView: true },
         vectorizeTileFn,
-      }).svg;
+      });
+      contourSvg = contourRes.svg;
+      contourDocument = contourRes.document ?? null;
     } else {
       contourSvg = svg;
-      centerlineSvg = vectorizeTiledNative({
+      contourDocument = document;
+      const clRes = vectorizeTiledNative({
         source,
         targetWidthMm,
         mode: 'cad_centerline',
         options: { ...options, _skipDualView: true },
         vectorizeTileFn,
-      }).svg;
+      });
+      centerlineSvg = clRes.svg;
+      centerlineDocument = clRes.document ?? null;
     }
     dualView = {
       available: true,
       defaultView: resolvedMode === 'cad_centerline' ? 'centerline' : 'contour',
       centerlineSvg,
       contourSvg,
+      centerlineDocument,
+      contourDocument,
     };
   }
 
@@ -908,6 +922,7 @@ export function vectorizeTiledNative(params: {
 
   return {
     svg,
+    document,
     widthMm: widthMmRounded,
     heightMm: heightMmRounded,
     pixelWidth: W,
@@ -917,14 +932,14 @@ export function vectorizeTiledNative(params: {
     upscaleFactor: 1,
     requestedMode: mode,
     resolvedMode,
-    outerCount: outerCircles.length + outerPaths.length,
-    holeCount: pocketCircles.length + pocketPaths.length,
-    featureCount: finalCenterlines.length,
-    centerlineCount: finalCenterlines.length,
-    lineCount,
-    circleCount: outerCircles.length + pocketCircles.length,
-    arcCount,
-    bezierCount,
+    outerCount: counts.outerCount,
+    holeCount: counts.holeCount,
+    featureCount: counts.featureCount,
+    centerlineCount: counts.centerlineCount,
+    lineCount: counts.lineCount,
+    circleCount: counts.circleCount,
+    arcCount: counts.arcCount,
+    bezierCount: counts.bezierCount,
     dedupedSegments: deduplicatedContours,
     filteredNoiseCount: tileNoiseSum,
     paletteColors: proxyResult.paletteColors,
@@ -952,6 +967,8 @@ export function vectorizeTiledNative(params: {
     estimatedStrokeWidthMm: proxyResult.estimatedStrokeWidthMm,
     centerlineSvg,
     contourSvg,
+    centerlineDocument,
+    contourDocument,
     dualView,
     sourceDiagnostic,
     tilingSummary,

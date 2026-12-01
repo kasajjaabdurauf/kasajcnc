@@ -1,4 +1,5 @@
 import { CncCircle, CncLayerName, CncPath, Point } from './types';
+export { serializeVectorDocumentToSvg } from './vectorDocument';
 
 export function formatCoord(val: number, decimals = 3): string {
   const factor = 10 ** decimals;

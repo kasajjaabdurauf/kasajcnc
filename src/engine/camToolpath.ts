@@ -11,6 +11,21 @@ import {
   SheetMaterialId,
 } from './sheetMaterials';
 import { Point } from './types';
+import {
+  CircularArcSegment,
+  CompoundPathEntity,
+  ContourEntity,
+  ContourSegment,
+  getCircularArcSweepRad,
+  GlyphEntity,
+  importSvgToVectorDocument,
+  resolveWorldPrimitives,
+  sampleCircularArcPoints,
+  sampleContourToPoints,
+  sampleCubicBezierPoints,
+  sampleQuadraticBezierPoints,
+  VectorDocument,
+} from './vectorDocument';
 
 export type CamPassLayer = 'centerlines_score' | 'inner_pockets' | 'outer_perimeter';
 
@@ -130,6 +145,7 @@ interface ParsedShape {
   r: number;
   nestingDepth: number;
   areaMm2: number;
+  nominalSegments?: ContourSegment[];
 }
 
 function signedArea(pts: Point[]): number {
@@ -175,224 +191,275 @@ function dedupeConsecutive(pts: Point[], tol = 1e-4): Point[] {
   return out;
 }
 
-function sampleSvgArc(
-  x1: number,
-  y1: number,
-  rxIn: number,
-  ryIn: number,
-  phiDeg: number,
-  largeArc: number,
-  sweep: number,
-  x2: number,
-  y2: number,
-  steps = 14,
-): Point[] {
-  if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) return [{ x: x2, y: y2 }];
-  let rx = Math.abs(rxIn);
-  let ry = Math.abs(ryIn);
-  if (rx < 1e-6 || ry < 1e-6) return [{ x: x2, y: y2 }];
-
-  const phi = (phiDeg * Math.PI) / 180;
-  const cPhi = Math.cos(phi);
-  const sPhi = Math.sin(phi);
-  const dx2 = (x1 - x2) * 0.5;
-  const dy2 = (y1 - y2) * 0.5;
-  const x1p = cPhi * dx2 + sPhi * dy2;
-  const y1p = -sPhi * dx2 + cPhi * dy2;
-
-  const lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-  if (lam > 1) {
-    const s = Math.sqrt(lam);
-    rx *= s;
-    ry *= s;
-  }
-
-  const num = Math.max(0, rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p);
-  const den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
-  let coef = den > 1e-12 ? Math.sqrt(num / den) : 0;
-  if (largeArc === sweep) coef = -coef;
-
-  const cxp = coef * ((rx * y1p) / ry);
-  const cyp = coef * (-(ry * x1p) / rx);
-  const cx = cPhi * cxp - sPhi * cyp + (x1 + x2) * 0.5;
-  const cy = sPhi * cxp + cPhi * cyp + (y1 + y2) * 0.5;
-
-  const ang = (ux: number, uy: number, vx: number, vy: number) => {
-    const dot = ux * vx + uy * vy;
-    const mag = Math.hypot(ux, uy) * Math.hypot(vx, vy);
-    const c = Math.max(-1, Math.min(1, dot / Math.max(1e-12, mag)));
-    const a = Math.acos(c);
-    return ux * vy - uy * vx < 0 ? -a : a;
-  };
-
-  const ux = (x1p - cxp) / rx;
-  const uy = (y1p - cyp) / ry;
-  const vx = (-x1p - cxp) / rx;
-  const vy = (-y1p - cyp) / ry;
-  const theta1 = ang(1, 0, ux, uy);
-  let dtheta = ang(ux, uy, vx, vy);
-  if (sweep === 0 && dtheta > 0) dtheta -= Math.PI * 2;
-  else if (sweep === 1 && dtheta < 0) dtheta += Math.PI * 2;
-
-  const pts: Point[] = [];
-  for (let k = 1; k <= steps; k++) {
-    const t = theta1 + dtheta * (k / steps);
-    pts.push({
-      x: cx + cPhi * (rx * Math.cos(t)) - sPhi * (ry * Math.sin(t)),
-      y: cy + sPhi * (rx * Math.cos(t)) + cPhi * (ry * Math.sin(t)),
-    });
-  }
-  return pts;
-}
-
-function parsePathSubpaths(d: string): Array<{ pts: Point[]; isClosed: boolean }> {
-  const tokens = d.match(/[a-zA-Z]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?/g);
-  if (!tokens) return [];
-  const out: Array<{ pts: Point[]; isClosed: boolean }> = [];
-  let cur: Point[] = [];
-  let i = 0;
-  let cmd = '';
-  let cx = 0;
-  let cy = 0;
-  let sx = 0;
-  let sy = 0;
-
-  const flush = (closed: boolean) => {
-    const pts = dedupeConsecutive(cur);
-    if ((closed && pts.length >= 3) || (!closed && pts.length >= 2)) {
-      out.push({ pts, isClosed: closed });
-    }
-    cur = [];
-  };
-
-  while (i < tokens.length) {
-    const t = tokens[i];
-    if (/^[a-zA-Z]$/.test(t)) {
-      cmd = t;
-      i++;
-      if (cmd === 'Z' || cmd === 'z') {
-        cx = sx;
-        cy = sy;
-        flush(true);
-      }
-      continue;
-    }
-
-    switch (cmd) {
-      case 'M':
-      case 'm': {
-        if (cur.length > 0) flush(false);
-        let nx = Number(tokens[i++]);
-        let ny = Number(tokens[i++]);
-        if (cmd === 'm') {
-          nx += cx;
-          ny += cy;
-        }
-        cx = sx = nx;
-        cy = sy = ny;
-        cur.push({ x: cx, y: cy });
-        cmd = cmd === 'M' ? 'L' : 'l';
-        break;
-      }
-      case 'L':
-      case 'l': {
-        let nx = Number(tokens[i++]);
-        let ny = Number(tokens[i++]);
-        if (cmd === 'l') {
-          nx += cx;
-          ny += cy;
-        }
-        cx = nx;
-        cy = ny;
-        cur.push({ x: cx, y: cy });
-        break;
-      }
-      case 'H':
-      case 'h': {
-        let nx = Number(tokens[i++]);
-        if (cmd === 'h') nx += cx;
-        cx = nx;
-        cur.push({ x: cx, y: cy });
-        break;
-      }
-      case 'V':
-      case 'v': {
-        let ny = Number(tokens[i++]);
-        if (cmd === 'v') ny += cy;
-        cy = ny;
-        cur.push({ x: cx, y: cy });
-        break;
-      }
-      case 'A':
-      case 'a': {
-        const rx = Number(tokens[i++]);
-        const ry = Number(tokens[i++]);
-        const rot = Number(tokens[i++]);
-        const large = Number(tokens[i++]);
-        const sweep = Number(tokens[i++]);
-        let nx = Number(tokens[i++]);
-        let ny = Number(tokens[i++]);
-        if (cmd === 'a') {
-          nx += cx;
-          ny += cy;
-        }
-        cur.push(...sampleSvgArc(cx, cy, rx, ry, rot, large, sweep, nx, ny, 14));
-        cx = nx;
-        cy = ny;
-        break;
-      }
-      case 'C':
-      case 'c': {
-        let x1 = Number(tokens[i++]);
-        let y1 = Number(tokens[i++]);
-        let x2 = Number(tokens[i++]);
-        let y2 = Number(tokens[i++]);
-        let nx = Number(tokens[i++]);
-        let ny = Number(tokens[i++]);
-        if (cmd === 'c') {
-          x1 += cx;
-          y1 += cy;
-          x2 += cx;
-          y2 += cy;
-          nx += cx;
-          ny += cy;
-        }
-        for (let k = 1; k <= 12; k++) {
-          const u = k / 12;
-          const m = 1 - u;
-          cur.push({
-            x: m * m * m * cx + 3 * m * m * u * x1 + 3 * m * u * u * x2 + u * u * u * nx,
-            y: m * m * m * cy + 3 * m * m * u * y1 + 3 * m * u * u * y2 + u * u * u * ny,
-          });
-        }
-        cx = nx;
-        cy = ny;
-        break;
-      }
-      default:
-        i++;
-        break;
-    }
-  }
-
-  if (cur.length > 0) {
-    const implicitClosed =
-      cur.length >= 3 && Math.hypot(cur[0].x - cur[cur.length - 1].x, cur[0].y - cur[cur.length - 1].y) < 0.05;
-    flush(implicitClosed);
-  }
-  return out;
-}
-
-function readAttr(attrs: string, name: string): string | null {
-  const re = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, 'i');
-  const m = attrs.match(re);
-  return m ? m[1] : null;
-}
-
 function mapLayerId(gid: string): CamPassLayer {
   if (gid === 'outer_perimeter' || gid === 'outer_profile') return 'outer_perimeter';
   if (gid === 'inner_pockets' || gid === 'holes') return 'inner_pockets';
   return 'centerlines_score';
+}
+
+function contourSegmentsToToolpathSegments(segments: ContourSegment[]): ToolpathSegment[] {
+  const out: ToolpathSegment[] = [];
+  for (const seg of segments) {
+    if (seg.kind === 'line') {
+      const len = Math.hypot(seg.to.x - seg.from.x, seg.to.y - seg.from.y);
+      if (len >= 1e-5) {
+        out.push({
+          kind: 'cut',
+          x1: seg.from.x,
+          y1: seg.from.y,
+          x2: seg.to.x,
+          y2: seg.to.y,
+          lengthMm: len,
+        });
+      }
+    } else if (seg.kind === 'circular_arc') {
+      const sweepRad = getCircularArcSweepRad(seg);
+      const absSweep = Math.abs(sweepRad);
+      if (absSweep <= Math.PI + 1e-4) {
+        out.push({
+          kind: 'arc',
+          x1: seg.from.x,
+          y1: seg.from.y,
+          x2: seg.to.x,
+          y2: seg.to.y,
+          cx: seg.cx,
+          cy: seg.cy,
+          cw: seg.sweep,
+          lengthMm: seg.r * absSweep,
+        });
+      } else {
+        const midAng = seg.startAngleRad + sweepRad * 0.5;
+        const midPt: Point = {
+          x: seg.cx + seg.r * Math.cos(midAng),
+          y: seg.cy + seg.r * Math.sin(midAng),
+        };
+        const halfLen = seg.r * (absSweep * 0.5);
+        out.push(
+          {
+            kind: 'arc',
+            x1: seg.from.x,
+            y1: seg.from.y,
+            x2: midPt.x,
+            y2: midPt.y,
+            cx: seg.cx,
+            cy: seg.cy,
+            cw: seg.sweep,
+            lengthMm: halfLen,
+          },
+          {
+            kind: 'arc',
+            x1: midPt.x,
+            y1: midPt.y,
+            x2: seg.to.x,
+            y2: seg.to.y,
+            cx: seg.cx,
+            cy: seg.cy,
+            cw: seg.sweep,
+            lengthMm: halfLen,
+          },
+        );
+      }
+    } else if (seg.kind === 'quadratic_bezier') {
+      const pts = sampleQuadraticBezierPoints(seg.from, seg.cp, seg.to, 12);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+        if (len >= 1e-5) {
+          out.push({
+            kind: 'cut',
+            x1: pts[i].x,
+            y1: pts[i].y,
+            x2: pts[i + 1].x,
+            y2: pts[i + 1].y,
+            lengthMm: len,
+          });
+        }
+      }
+    } else if (seg.kind === 'cubic_bezier') {
+      const pts = sampleCubicBezierPoints(seg.from, seg.cp1, seg.cp2, seg.to, 14);
+      for (let i = 0; i < pts.length - 1; i++) {
+        const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+        if (len >= 1e-5) {
+          out.push({
+            kind: 'cut',
+            x1: pts[i].x,
+            y1: pts[i].y,
+            x2: pts[i + 1].x,
+            y2: pts[i + 1].y,
+            lengthMm: len,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
+  const worldPrims = resolveWorldPrimitives(doc);
+  const shapes: ParsedShape[] = [];
+  let shapeSeq = 0;
+
+  const pushContour = (ent: ContourEntity, layer: CamPassLayer) => {
+    const rawPts = sampleContourToPoints(ent.segments, ent.closed, 14);
+    const pts = dedupeConsecutive(rawPts);
+    if ((ent.closed && pts.length >= 3) || (!ent.closed && pts.length >= 2)) {
+      shapeSeq++;
+      shapes.push({
+        id: `shape-${shapeSeq}`,
+        layer,
+        isClosed: ent.closed,
+        isCircle: false,
+        pts,
+        cx: 0,
+        cy: 0,
+        r: 0,
+        nestingDepth: 0,
+        areaMm2: ent.closed ? polyArea(pts) : 0,
+        nominalSegments: ent.segments,
+      });
+    }
+  };
+
+  for (const ent of worldPrims) {
+    const layer = mapLayerId(ent.layer);
+    if (ent.kind === 'circle') {
+      if (ent.r > 0) {
+        shapeSeq++;
+        shapes.push({
+          id: `shape-${shapeSeq}`,
+          layer,
+          isClosed: true,
+          isCircle: true,
+          pts: circleToPoly(ent.cx, ent.cy, ent.r, 36),
+          cx: ent.cx,
+          cy: ent.cy,
+          r: ent.r,
+          nestingDepth: 0,
+          areaMm2: Math.PI * ent.r * ent.r,
+        });
+      }
+    } else if (ent.kind === 'line') {
+      const len = Math.hypot(ent.to.x - ent.from.x, ent.to.y - ent.from.y);
+      if (len >= 1e-4) {
+        shapeSeq++;
+        shapes.push({
+          id: `shape-${shapeSeq}`,
+          layer,
+          isClosed: false,
+          isCircle: false,
+          pts: [ent.from, ent.to],
+          cx: 0,
+          cy: 0,
+          r: 0,
+          nestingDepth: 0,
+          areaMm2: 0,
+          nominalSegments: [{ kind: 'line', from: ent.from, to: ent.to }],
+        });
+      }
+    } else if (ent.kind === 'circular_arc') {
+      const seg: CircularArcSegment = {
+        kind: 'circular_arc',
+        from: ent.from,
+        to: ent.to,
+        cx: ent.cx,
+        cy: ent.cy,
+        r: ent.r,
+        startAngleRad: ent.startAngleRad,
+        endAngleRad: ent.endAngleRad,
+        sweep: ent.sweep,
+        largeArc: ent.largeArc,
+      };
+      const pts = dedupeConsecutive([ent.from, ...sampleCircularArcPoints(seg, 14)]);
+      if (pts.length >= 2) {
+        shapeSeq++;
+        shapes.push({
+          id: `shape-${shapeSeq}`,
+          layer,
+          isClosed: false,
+          isCircle: false,
+          pts,
+          cx: ent.cx,
+          cy: ent.cy,
+          r: ent.r,
+          nestingDepth: 0,
+          areaMm2: 0,
+          nominalSegments: [seg],
+        });
+      }
+    } else if (ent.kind === 'quadratic_bezier') {
+      const pts = dedupeConsecutive(sampleQuadraticBezierPoints(ent.from, ent.cp, ent.to, 14));
+      if (pts.length >= 2) {
+        shapeSeq++;
+        shapes.push({
+          id: `shape-${shapeSeq}`,
+          layer,
+          isClosed: false,
+          isCircle: false,
+          pts,
+          cx: 0,
+          cy: 0,
+          r: 0,
+          nestingDepth: 0,
+          areaMm2: 0,
+          nominalSegments: [{ kind: 'quadratic_bezier', from: ent.from, cp: ent.cp, to: ent.to }],
+        });
+      }
+    } else if (ent.kind === 'cubic_bezier') {
+      const pts = dedupeConsecutive(sampleCubicBezierPoints(ent.from, ent.cp1, ent.cp2, ent.to, 14));
+      if (pts.length >= 2) {
+        shapeSeq++;
+        shapes.push({
+          id: `shape-${shapeSeq}`,
+          layer,
+          isClosed: false,
+          isCircle: false,
+          pts,
+          cx: 0,
+          cy: 0,
+          r: 0,
+          nestingDepth: 0,
+          areaMm2: 0,
+          nominalSegments: [
+            { kind: 'cubic_bezier', from: ent.from, cp1: ent.cp1, cp2: ent.cp2, to: ent.to },
+          ],
+        });
+      }
+    } else if (ent.kind === 'ellipse') {
+      const pts: Point[] = [];
+      const cosR = Math.cos(ent.rotationRad);
+      const sinR = Math.sin(ent.rotationRad);
+      for (let k = 0; k < 36; k++) {
+        const a = (2 * Math.PI * k) / 36;
+        const lx = ent.rx * Math.cos(a);
+        const ly = ent.ry * Math.sin(a);
+        pts.push({
+          x: ent.cx + lx * cosR - ly * sinR,
+          y: ent.cy + lx * sinR + ly * cosR,
+        });
+      }
+      shapeSeq++;
+      shapes.push({
+        id: `shape-${shapeSeq}`,
+        layer,
+        isClosed: true,
+        isCircle: false,
+        pts,
+        cx: ent.cx,
+        cy: ent.cy,
+        r: (ent.rx + ent.ry) * 0.5,
+        nestingDepth: 0,
+        areaMm2: Math.PI * ent.rx * ent.ry,
+      });
+    } else if (ent.kind === 'contour') {
+      pushContour(ent, layer);
+    } else if (ent.kind === 'compound_path' || ent.kind === 'glyph') {
+      const comp = ent as CompoundPathEntity | GlyphEntity;
+      for (const sp of comp.subpaths) {
+        pushContour(sp, layer);
+      }
+    }
+  }
+  return shapes;
 }
 
 function circleToPoly(cx: number, cy: number, r: number, segments = 36): Point[] {
@@ -859,7 +926,10 @@ function nnTwoOptOrder(ops: CamOperation[], startPos: Point): CamOperation[] {
   return ordered;
 }
 
-export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = {}): SheetCamPlan {
+export function planSheetCamToolpathFromDocument(
+  doc: VectorDocument,
+  options: SheetCamOptions = {},
+): SheetCamPlan {
   const preset = resolveSheetCamPreset(
     options.materialId,
     options.thicknessMm,
@@ -901,67 +971,9 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
   const sheetWidthMm = Math.max(10, options.sheetWidthMm ?? 1250);
   const sheetHeightMm = Math.max(10, options.sheetHeightMm ?? 2500);
 
-  const svgTag = svgXml.match(/<svg\b([^>]*)>/i);
-  const vbAttr = (svgTag ? readAttr(svgTag[1], 'viewBox') : null) || '0 0 100 100';
-  const vbParts = vbAttr.trim().split(/\s+/).map(Number);
-  const widthMm = vbParts[2] || 100;
-  const heightMm = vbParts[3] || 100;
-
-  const shapes: ParsedShape[] = [];
-  let shapeSeq = 0;
-
-  const groupRe = /<g\b([^>]*)>([\s\S]*?)<\/g>/gi;
-  let gMatch: RegExpExecArray | null;
-  while ((gMatch = groupRe.exec(svgXml)) !== null) {
-    const gid = readAttr(gMatch[1], 'id') || 'outer_perimeter';
-    const layer = mapLayerId(gid);
-    const body = gMatch[2];
-
-    const circleRe = /<circle\b([^>]*)\/?>/gi;
-    let cMatch: RegExpExecArray | null;
-    while ((cMatch = circleRe.exec(body)) !== null) {
-      const cx = Number(readAttr(cMatch[1], 'cx'));
-      const cy = Number(readAttr(cMatch[1], 'cy'));
-      const r = Number(readAttr(cMatch[1], 'r'));
-      if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(r) && r > 0) {
-        shapeSeq++;
-        shapes.push({
-          id: `shape-${shapeSeq}`,
-          layer,
-          isClosed: true,
-          isCircle: true,
-          pts: circleToPoly(cx, cy, r, 36),
-          cx,
-          cy,
-          r,
-          nestingDepth: 0,
-          areaMm2: Math.PI * r * r,
-        });
-      }
-    }
-
-    const pathRe = /<path\b([^>]*)\/?>/gi;
-    let pMatch: RegExpExecArray | null;
-    while ((pMatch = pathRe.exec(body)) !== null) {
-      const d = readAttr(pMatch[1], 'd');
-      if (!d) continue;
-      for (const sub of parsePathSubpaths(d)) {
-        shapeSeq++;
-        shapes.push({
-          id: `shape-${shapeSeq}`,
-          layer,
-          isClosed: sub.isClosed,
-          isCircle: false,
-          pts: sub.pts,
-          cx: 0,
-          cy: 0,
-          r: 0,
-          nestingDepth: 0,
-          areaMm2: sub.isClosed ? polyArea(sub.pts) : 0,
-        });
-      }
-    }
-  }
+  const widthMm = doc.widthMm || 100;
+  const heightMm = doc.heightMm || 100;
+  const shapes = documentToParsedShapes(doc);
 
   const innerShapes = shapes.filter((s) => s.layer === 'inner_pockets');
   for (const s of innerShapes) {
@@ -1003,21 +1015,30 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
     recordSegs(s.pts, s.isClosed);
 
     if (s.layer === 'centerlines_score') {
-      const cutSegments: ToolpathSegment[] = [];
-      const limit = s.isClosed ? s.pts.length : Math.max(0, s.pts.length - 1);
-      for (let i = 0; i < limit; i++) {
-        const a = s.pts[i];
-        const b = s.pts[(i + 1) % s.pts.length];
-        cutSegments.push({
-          kind: 'cut',
-          x1: a.x,
-          y1: a.y,
-          x2: b.x,
-          y2: b.y,
-          lengthMm: Math.hypot(b.x - a.x, b.y - a.y),
-        });
+      let cutSegments: ToolpathSegment[];
+      if (s.nominalSegments && s.nominalSegments.length > 0) {
+        cutSegments = contourSegmentsToToolpathSegments(s.nominalSegments);
+      } else {
+        cutSegments = [];
+        const limit = s.isClosed ? s.pts.length : Math.max(0, s.pts.length - 1);
+        for (let i = 0; i < limit; i++) {
+          const a = s.pts[i];
+          const b = s.pts[(i + 1) % s.pts.length];
+          cutSegments.push({
+            kind: 'cut',
+            x1: a.x,
+            y1: a.y,
+            x2: b.x,
+            y2: b.y,
+            lengthMm: Math.hypot(b.x - a.x, b.y - a.y),
+          });
+        }
       }
+      if (cutSegments.length === 0) continue;
       const cutLengthMm = cutSegments.reduce((acc, seg) => acc + seg.lengthMm, 0);
+      const firstPt = { x: cutSegments[0].x1, y: cutSegments[0].y1 };
+      const lastSeg = cutSegments[cutSegments.length - 1];
+      const lastPt = s.isClosed ? firstPt : { x: lastSeg.x2, y: lastSeg.y2 };
       scoreOps.push({
         seq: 0,
         id: s.id,
@@ -1029,9 +1050,9 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
         kerfPts: s.pts,
         nominalCircle: s.isCircle ? { cx: s.cx, cy: s.cy, r: s.r } : null,
         kerfCircle: s.isCircle ? { cx: s.cx, cy: s.cy, r: s.r } : null,
-        piercePt: s.pts[0],
-        entryPt: s.pts[0],
-        exitPt: s.isClosed ? s.pts[0] : s.pts[s.pts.length - 1],
+        piercePt: firstPt,
+        entryPt: firstPt,
+        exitPt: lastPt,
         leadInSegments: [],
         cutSegments,
         leadOutSegments: [],
@@ -1421,6 +1442,14 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
   };
 }
 
+export function planSheetCamToolpath(
+  input: VectorDocument | string,
+  options: SheetCamOptions = {},
+): SheetCamPlan {
+  const doc = typeof input === 'string' ? importSvgToVectorDocument(input) : input;
+  return planSheetCamToolpathFromDocument(doc, options);
+}
+
 function camSegmentToSvgD(seg: ToolpathSegment): string {
   if (seg.cx !== undefined && seg.cy !== undefined) {
     const r = Math.hypot(seg.x1 - seg.cx, seg.y1 - seg.cy);
@@ -1456,11 +1485,12 @@ export function exportCamPlanToSvg(
           ? innerEls
           : scoreEls;
 
+    const hasCutArcs = op.cutSegments.some((s) => s.cx !== undefined && s.cy !== undefined);
     if (op.isCircle && op.kerfCircle && op.tabsApplied === 0) {
       targetArr.push(
         `    <circle cx="${op.kerfCircle.cx.toFixed(3)}" cy="${op.kerfCircle.cy.toFixed(3)}" r="${op.kerfCircle.r.toFixed(3)}" />`,
       );
-    } else if (op.tabsApplied > 0 || !op.isClosed) {
+    } else if (op.tabsApplied > 0 || !op.isClosed || hasCutArcs) {
       for (const seg of op.cutSegments) {
         if (seg.kind === 'rapid') continue;
         targetArr.push(`    <path d="${camSegmentToSvgD(seg)}" />`);
