@@ -44,7 +44,9 @@ import {
   extractEdtRidgeSkeleton,
   preprocessForCnc,
 } from './preprocessor';
+import { computeSourceQualityDiagnostic } from './sourcePipeline';
 import { formatCoord, serializeCncSvg } from './svgPostprocess';
+import { vectorizeTiledNative } from './tiledVectorizer';
 import {
   APEX_MAX_ANGLE_DEG,
   APEX_MERGE_DIST_MM,
@@ -3414,7 +3416,7 @@ export function fitClosedContourHybrid(
     const hasCornerEnds = inTurn >= 25 && outTurn >= 25;
     if (
       maxDev <= straightMaxDev &&
-      meanSigned <= Math.max(0.14, 0.08 * upscaleFactor) &&
+      meanSigned <= Math.max(0.22, 0.12 * upscaleFactor) &&
       (hasCornerEnds ||
         (chordLen >= Math.max(45, 3.5 / Math.max(1e-5, geomScaleMm)) && inTurn >= 15 && outTurn >= 15) ||
         (chordLen >= Math.max(60, 4.5 / Math.max(1e-5, geomScaleMm)) && inTurn >= 4 && outTurn >= 4))
@@ -3446,13 +3448,14 @@ export function fitClosedContourHybrid(
       const prevK = (k - 1 + cm) % cm;
       if (!isStraight[prevK]) continue;
 
+      const maxCornerSteps = Math.max(5, Math.round(4 * upscaleFactor));
       let runEnd = k;
       let steps = 0;
-      while (!isStraight[runEnd] && steps < 5) {
+      while (!isStraight[runEnd] && steps < maxCornerSteps) {
         runEnd = (runEnd + 1) % cm;
         steps++;
       }
-      if (!isStraight[runEnd] || runEnd === prevK || steps >= 5) continue;
+      if (!isStraight[runEnd] || runEnd === prevK || steps >= maxCornerSteps) continue;
 
       const maxCornerGapLen = Math.max(14, 7.0 * upscaleFactor);
       const maxCornerSnapDist = Math.max(10, 5.0 * upscaleFactor);
@@ -3958,6 +3961,27 @@ export function vectorizeCncRaster(
   }
   const t0 = performance.now();
 
+  const preserveNativeResolution = options.preserveNativeResolution ?? true;
+  const maxDirectPx = Math.max(1024, options.maxDirectPx ?? 2800);
+  const enableTiling = options.enableTiling ?? true;
+  const longestNative = Math.max(source.width, source.height);
+
+  if (
+    !cachedPreprocessed &&
+    !options._insideTileRun &&
+    preserveNativeResolution &&
+    enableTiling &&
+    longestNative > maxDirectPx
+  ) {
+    return vectorizeTiledNative({
+      source,
+      targetWidthMm,
+      mode,
+      options,
+      vectorizeTileFn: vectorizeCncRaster,
+    });
+  }
+
   const minAreaPx2 = Math.max(0, options.minAreaPx2 ?? computeAutoMinAreaPx2(source.width, source.height));
   const maxColors = Math.max(1, Math.min(12, options.maxColors ?? 6));
   const angleSnap = options.angleSnap ?? true;
@@ -3978,7 +4002,16 @@ export function vectorizeCncRaster(
     (options.smoothingRadiusPx === undefined ||
       Math.abs(cachedPreprocessed.smoothingRadiusPx - options.smoothingRadiusPx) < 1e-4)
       ? cachedPreprocessed
-      : preprocessForCnc(source, 2400, 2600, options.smoothingRadiusPx);
+      : preprocessForCnc(source, {
+          targetLongestPx: 900,
+          maxUpscaledPx: 2000,
+          smoothingRadiusPx: options.smoothingRadiusPx,
+          preserveNativeResolution,
+          skipResampling: options.skipResampling ?? false,
+          sharpenMode: options.sharpenMode ?? 'off',
+          sharpenAmount: options.sharpenAmount,
+          sourceMetadata: options.sourceMetadata,
+        });
   const smoothingRadiusPx = preprocessed.smoothingRadiusPx;
 
   const distinctColorCount =
@@ -4925,6 +4958,20 @@ export function vectorizeCncRaster(
 
   const elapsedMs = performance.now() - t0;
 
+  const sourceDiagnostic =
+    preprocessed.sourceDiagnostic ??
+    computeSourceQualityDiagnostic(source, {
+      metadataOverride: options.sourceMetadata,
+      resamplingUsed: preprocessed.upscaleFactor !== 1,
+      resamplingFactor: preprocessed.upscaleFactor,
+      sharpening: Boolean(preprocessed.sharpeningApplied),
+      sharpeningAmount: preprocessed.sharpeningAmount ?? 0,
+      smoothing: preprocessed.smoothingRadiusPx > 0.05,
+      smoothingRadiusPx: preprocessed.smoothingRadiusPx,
+      shadingNormalized: preprocessed.shadingNormalized,
+      polarityInverted: Boolean(preprocessed.polarityInverted),
+    });
+
   return {
     svg,
     widthMm: widthMmRounded,
@@ -4967,5 +5014,13 @@ export function vectorizeCncRaster(
     centerlineSvg,
     contourSvg,
     dualView,
+    sourceDiagnostic,
+    tilingSummary: {
+      used: false,
+      tileCount: 1,
+      activeTileCount: 1,
+      overlapPx: 0,
+      deduplicatedContours: 0,
+    },
   };
 }

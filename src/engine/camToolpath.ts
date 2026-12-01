@@ -66,6 +66,8 @@ export interface CamCheckItem {
   yMm?: number;
 }
 
+export type CutOrderMode = 'score_inner_outer' | 'inner_outer_score' | 'shortest_path';
+
 export interface SheetCamOptions {
   materialId?: SheetMaterialId;
   thicknessMm?: number;
@@ -75,6 +77,10 @@ export interface SheetCamOptions {
   pierceDelayS?: number;
   leadInType?: LeadInType;
   leadInLengthMm?: number;
+  leadOutLengthMm?: number;
+  cutOrder?: CutOrderMode;
+  minHoleMm?: number;
+  minBridgeMm?: number;
   postProcessor?: PostProcessorId;
   tabsEnabled?: boolean;
   tabWidthMm?: number;
@@ -87,6 +93,7 @@ export interface SheetCamPlan {
   heightMm: number;
   preset: SheetCamPresetConfig;
   postProcessor: PostProcessorId;
+  cutOrder: CutOrderMode;
   kerfMm: number;
   feedRateMmMin: number;
   scoreFeedRateMmMin: number;
@@ -94,6 +101,9 @@ export interface SheetCamPlan {
   pierceDelayS: number;
   leadInType: LeadInType;
   leadInLengthMm: number;
+  leadOutLengthMm: number;
+  minHoleMm: number;
+  minBridgeMm: number;
   tabsEnabled: boolean;
   tabWidthMm: number;
   sheetWidthMm: number;
@@ -452,7 +462,99 @@ export function offsetPolygonMm(pts: Point[], deltaMm: number): Point[] | null {
   if (deltaMm < 0 && (newArea < 1e-4 || newArea >= oldArea * 1.02)) {
     return null;
   }
-  return dedupeConsecutive(out);
+
+  // Repair local miter bowties on tight concave segments by trimming self-intersecting spikes
+  let cleaned = dedupeConsecutive(out);
+  for (let pass = 0; pass < 3 && cleaned.length >= 4; pass++) {
+    let trimmed = false;
+    const m = cleaned.length;
+    for (let i = 0; i < m && !trimmed; i++) {
+      const a1 = cleaned[i];
+      const a2 = cleaned[(i + 1) % m];
+      for (let j = i + 2; j < m; j++) {
+        if (i === 0 && j === m - 1) continue;
+        const b1 = cleaned[j];
+        const b2 = cleaned[(j + 1) % m];
+        if (!segmentsIntersect(a1, a2, b1, b2)) continue;
+        // Compute intersection point and drop the smaller inverted loop
+        const dAx = a2.x - a1.x;
+        const dAy = a2.y - a1.y;
+        const dBx = b2.x - b1.x;
+        const dBy = b2.y - b1.y;
+        const det = dAx * dBy - dAy * dBx;
+        if (Math.abs(det) < 1e-9) continue;
+        const t = ((b1.x - a1.x) * dBy - (b1.y - a1.y) * dBx) / det;
+        const ix = a1.x + t * dAx;
+        const iy = a1.y + t * dAy;
+        const loopA = [
+          ...cleaned.slice(0, i + 1),
+          { x: ix, y: iy },
+          ...cleaned.slice(j + 1),
+        ];
+        const loopB = [{ x: ix, y: iy }, ...cleaned.slice(i + 1, j + 1)];
+        const keep = polyArea(loopA) >= polyArea(loopB) ? loopA : loopB;
+        if (keep.length >= 3) {
+          cleaned = dedupeConsecutive(keep);
+          trimmed = true;
+          break;
+        }
+      }
+    }
+    if (!trimmed) break;
+  }
+
+  if (cleaned.length < 3) return null;
+  const finalArea = polyArea(cleaned);
+  if (deltaMm < 0 && (finalArea < 1e-4 || finalArea >= oldArea * 1.02)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function pointToSegDist(p: Point, a: Point, b: Point): { dist: number; mid: Point } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const l2 = dx * dx + dy * dy;
+  const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0;
+  const cx = a.x + t * dx;
+  const cy = a.y + t * dy;
+  return {
+    dist: Math.hypot(p.x - cx, p.y - cy),
+    mid: { x: (p.x + cx) * 0.5, y: (p.y + cy) * 0.5 },
+  };
+}
+
+function minBridgeBetweenShapes(a: ParsedShape, b: ParsedShape): { dist: number; mid: Point } {
+  if (a.isCircle && b.isCircle) {
+    const centerDist = Math.hypot(b.cx - a.cx, b.cy - a.cy);
+    const gap = Math.abs(centerDist - a.r - b.r);
+    const ux = centerDist > 1e-6 ? (b.cx - a.cx) / centerDist : 1;
+    const uy = centerDist > 1e-6 ? (b.cy - a.cy) / centerDist : 0;
+    return {
+      dist: gap,
+      mid: {
+        x: a.cx + ux * (a.r + gap * 0.5),
+        y: a.cy + uy * (a.r + gap * 0.5),
+      },
+    };
+  }
+  let bestDist = Infinity;
+  let bestMid: Point = { x: 0, y: 0 };
+  const sampleA = a.pts;
+  const sampleB = b.pts;
+  for (let i = 0; i < sampleA.length; i++) {
+    const p = sampleA[i];
+    for (let j = 0; j < sampleB.length; j++) {
+      const b1 = sampleB[j];
+      const b2 = sampleB[(j + 1) % sampleB.length];
+      const res = pointToSegDist(p, b1, b2);
+      if (res.dist < bestDist) {
+        bestDist = res.dist;
+        bestMid = res.mid;
+      }
+    }
+  }
+  return { dist: bestDist, mid: bestMid };
 }
 
 function segmentsIntersect(a1: Point, a2: Point, b1: Point, b2: Point): boolean {
@@ -780,6 +882,19 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
     options.leadInLengthMm !== undefined && Number.isFinite(options.leadInLengthMm) && options.leadInLengthMm >= 0
       ? options.leadInLengthMm
       : preset.leadInLengthMm;
+  const leadOutLengthMm =
+    options.leadOutLengthMm !== undefined && Number.isFinite(options.leadOutLengthMm) && options.leadOutLengthMm >= 0
+      ? options.leadOutLengthMm
+      : preset.leadOutLengthMm;
+  const cutOrder: CutOrderMode = options.cutOrder ?? 'score_inner_outer';
+  const minHoleMm =
+    options.minHoleMm !== undefined && Number.isFinite(options.minHoleMm) && options.minHoleMm > 0
+      ? options.minHoleMm
+      : preset.minHoleMm;
+  const minBridgeMm =
+    options.minBridgeMm !== undefined && Number.isFinite(options.minBridgeMm) && options.minBridgeMm > 0
+      ? options.minBridgeMm
+      : preset.minBridgeMm;
   const postProcessor: PostProcessorId = options.postProcessor ?? preset.postProcessor;
   const tabsEnabled = Boolean(options.tabsEnabled ?? false);
   const tabWidthMm = Math.max(0.4, options.tabWidthMm ?? 1.0);
@@ -955,13 +1070,13 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
 
     if (s.isCircle) {
       const diam = s.r * 2;
-      if (!isOuter && diam < preset.minHoleMm) {
+      if (!isOuter && diam < minHoleMm) {
         checks.push({
           id: `hole-${s.id}`,
           category: 'min_hole',
           severity: diam >= kerfMm ? 'warning' : 'error',
           title: `Undersized hole Ø ${diam.toFixed(2)} mm`,
-          detail: `Rule requires >= ${preset.minHoleMm.toFixed(2)} mm (${preset.minHoleMultiplier.toFixed(1)}× ${preset.thicknessMm}mm).`,
+          detail: `Rule requires >= ${minHoleMm.toFixed(2)} mm (${preset.thicknessMm}mm ${preset.machineId.replace('_', ' ')}).`,
           xMm: s.cx,
           yMm: s.cy,
         });
@@ -1044,13 +1159,13 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
         if (p.y > maxY) maxY = p.y;
       }
       const minSpan = Math.min(maxX - minX, maxY - minY);
-      if (!isOuter && minSpan < preset.minHoleMm) {
+      if (!isOuter && minSpan < minHoleMm) {
         checks.push({
           id: `hole-${s.id}`,
           category: 'min_hole',
           severity: minSpan >= kerfMm ? 'warning' : 'error',
           title: `Narrow pocket (${minSpan.toFixed(2)} mm)`,
-          detail: `Pocket span < ${preset.minHoleMm.toFixed(2)} mm min feature rule.`,
+          detail: `Pocket span < ${minHoleMm.toFixed(2)} mm min feature rule.`,
           xMm: (minX + maxX) * 0.5,
           yMm: (minY + maxY) * 0.5,
         });
@@ -1075,7 +1190,7 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
         isOuter,
         leadType: leadInType,
         leadLenMm: leadInLengthMm,
-        leadOutMm: preset.leadOutLengthMm,
+        leadOutMm: leadOutLengthMm,
         overcutMm: preset.overcutMm,
       });
 
@@ -1130,25 +1245,67 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
     }
   }
 
-  const orderedScore = nnTwoOptOrder(scoreOps, { x: 0, y: heightMm });
-  let curPos: Point =
-    orderedScore.length > 0 ? orderedScore[orderedScore.length - 1].exitPt : { x: 0, y: heightMm };
-
   const depthMap = new Map<number, CamOperation[]>();
   for (const item of innerOps) {
     const arr = depthMap.get(item.depth) ?? [];
     arr.push(item.op);
     depthMap.set(item.depth, arr);
   }
-  const orderedInner: CamOperation[] = [];
-  for (const depth of Array.from(depthMap.keys()).sort((a, b) => b - a)) {
-    const grp = nnTwoOptOrder(depthMap.get(depth)!, curPos);
-    orderedInner.push(...grp);
-    if (grp.length > 0) curPos = grp[grp.length - 1].exitPt;
+
+  let operations: CamOperation[] = [];
+  if (cutOrder === 'inner_outer_score') {
+    let curPos: Point = { x: 0, y: heightMm };
+    const orderedInner: CamOperation[] = [];
+    for (const depth of Array.from(depthMap.keys()).sort((a, b) => b - a)) {
+      const grp = nnTwoOptOrder(depthMap.get(depth)!, curPos);
+      orderedInner.push(...grp);
+      if (grp.length > 0) curPos = grp[grp.length - 1].exitPt;
+    }
+    const orderedOuter = nnTwoOptOrder(outerOps, curPos);
+    if (orderedOuter.length > 0) curPos = orderedOuter[orderedOuter.length - 1].exitPt;
+    const orderedScore = nnTwoOptOrder(scoreOps, curPos);
+    operations = [...orderedInner, ...orderedOuter, ...orderedScore];
+  } else if (cutOrder === 'shortest_path') {
+    const allCut = [...scoreOps, ...innerOps.map((x) => x.op), ...outerOps];
+    operations = nnTwoOptOrder(allCut, { x: 0, y: heightMm });
+  } else {
+    const orderedScore = nnTwoOptOrder(scoreOps, { x: 0, y: heightMm });
+    let curPos: Point =
+      orderedScore.length > 0 ? orderedScore[orderedScore.length - 1].exitPt : { x: 0, y: heightMm };
+    const orderedInner: CamOperation[] = [];
+    for (const depth of Array.from(depthMap.keys()).sort((a, b) => b - a)) {
+      const grp = nnTwoOptOrder(depthMap.get(depth)!, curPos);
+      orderedInner.push(...grp);
+      if (grp.length > 0) curPos = grp[grp.length - 1].exitPt;
+    }
+    const orderedOuter = nnTwoOptOrder(outerOps, curPos);
+    operations = [...orderedScore, ...orderedInner, ...orderedOuter];
   }
 
-  const orderedOuter = nnTwoOptOrder(outerOps, curPos);
-  const operations = [...orderedScore, ...orderedInner, ...orderedOuter];
+  // Thin web / bridge check between distinct closed cut shapes
+  const cutShapes = shapes.filter((s) => s.layer !== 'centerlines_score' && s.isClosed && s.pts.length >= 3);
+  let thinBridgeCount = 0;
+  for (let i = 0; i < cutShapes.length; i++) {
+    for (let j = i + 1; j < cutShapes.length; j++) {
+      const sa = cutShapes[i];
+      const sb = cutShapes[j];
+      const bridge = minBridgeBetweenShapes(sa, sb);
+      if (bridge.dist > 0.05 && bridge.dist < minBridgeMm) {
+        thinBridgeCount++;
+        if (thinBridgeCount <= 4) {
+          checks.push({
+            id: `bridge-${sa.id}-${sb.id}`,
+            category: 'thin_bridge',
+            severity: bridge.dist < kerfMm * 1.2 ? 'error' : 'warning',
+            title: `Thin bridge ${bridge.dist.toFixed(2)} mm`,
+            detail: `Clearance between cut walls < ${minBridgeMm.toFixed(2)} mm min web.`,
+            xMm: bridge.mid.x,
+            yMm: bridge.mid.y,
+          });
+        }
+      }
+    }
+  }
 
   let prevPt: Point = { x: 0, y: heightMm };
   let totalCutLengthMm = 0;
@@ -1237,6 +1394,7 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
     heightMm: Number(heightMm.toFixed(3)),
     preset,
     postProcessor,
+    cutOrder,
     kerfMm,
     feedRateMmMin,
     scoreFeedRateMmMin: preset.scoreFeedRateMmMin,
@@ -1244,6 +1402,9 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
     pierceDelayS,
     leadInType,
     leadInLengthMm,
+    leadOutLengthMm,
+    minHoleMm,
+    minBridgeMm,
     tabsEnabled,
     tabWidthMm,
     sheetWidthMm,
@@ -1258,4 +1419,98 @@ export function planSheetCamToolpath(svgXml: string, options: SheetCamOptions = 
     estimatedTimeS,
     gcode,
   };
+}
+
+function camSegmentToSvgD(seg: ToolpathSegment): string {
+  if (seg.cx !== undefined && seg.cy !== undefined) {
+    const r = Math.hypot(seg.x1 - seg.cx, seg.y1 - seg.cy);
+    if (Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) < 1e-3 && r > 1e-3) {
+      const mx = seg.cx * 2 - seg.x1;
+      const my = seg.cy * 2 - seg.y1;
+      return `M${seg.x1.toFixed(3)} ${seg.y1.toFixed(3)} A${r.toFixed(3)} ${r.toFixed(3)} 0 1 ${seg.cw ? 1 : 0} ${mx.toFixed(3)} ${my.toFixed(3)} A${r.toFixed(3)} ${r.toFixed(3)} 0 1 ${seg.cw ? 1 : 0} ${seg.x2.toFixed(3)} ${seg.y2.toFixed(3)}`;
+    }
+    return `M${seg.x1.toFixed(3)} ${seg.y1.toFixed(3)} A${r.toFixed(3)} ${r.toFixed(3)} 0 0 ${seg.cw ? 1 : 0} ${seg.x2.toFixed(3)} ${seg.y2.toFixed(3)}`;
+  }
+  return `M${seg.x1.toFixed(3)} ${seg.y1.toFixed(3)} L${seg.x2.toFixed(3)} ${seg.y2.toFixed(3)}`;
+}
+
+/**
+ * Exports a kerf-compensated millimeter CAM SVG directly from the active SheetCamPlan
+ * so SVG export, DXF export, Toolpath Sim, and G-Code share one single source of truth.
+ */
+export function exportCamPlanToSvg(
+  plan: SheetCamPlan,
+  opts: { includeLeads?: boolean } = {},
+): string {
+  const includeLeads = opts.includeLeads ?? true;
+  const outerEls: string[] = [];
+  const innerEls: string[] = [];
+  const scoreEls: string[] = [];
+  const leadEls: string[] = [];
+
+  for (const op of plan.operations) {
+    const targetArr =
+      op.layer === 'outer_perimeter'
+        ? outerEls
+        : op.layer === 'inner_pockets'
+          ? innerEls
+          : scoreEls;
+
+    if (op.isCircle && op.kerfCircle && op.tabsApplied === 0) {
+      targetArr.push(
+        `    <circle cx="${op.kerfCircle.cx.toFixed(3)}" cy="${op.kerfCircle.cy.toFixed(3)}" r="${op.kerfCircle.r.toFixed(3)}" />`,
+      );
+    } else if (op.tabsApplied > 0 || !op.isClosed) {
+      for (const seg of op.cutSegments) {
+        if (seg.kind === 'rapid') continue;
+        targetArr.push(`    <path d="${camSegmentToSvgD(seg)}" />`);
+      }
+    } else if (op.kerfPts.length >= 2) {
+      const pts = op.kerfPts;
+      const d =
+        `M${pts[0].x.toFixed(3)} ${pts[0].y.toFixed(3)}` +
+        pts
+          .slice(1)
+          .map((p) => ` L${p.x.toFixed(3)} ${p.y.toFixed(3)}`)
+          .join('') +
+        (op.isClosed ? ' Z' : '');
+      targetArr.push(`    <path d="${d}" />`);
+    }
+
+    if (includeLeads) {
+      for (const seg of [...op.leadInSegments, ...op.leadOutSegments]) {
+        leadEls.push(`    <path d="${camSegmentToSvgD(seg)}" />`);
+      }
+    }
+  }
+
+  const groups: string[] = [];
+  if (scoreEls.length > 0) {
+    groups.push(
+      `  <g id="centerlines_score" fill="none" stroke="#16A34A" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round">\n${scoreEls.join('\n')}\n  </g>`,
+    );
+  }
+  if (innerEls.length > 0) {
+    groups.push(
+      `  <g id="inner_pockets" fill="none" stroke="#2563EB" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round">\n${innerEls.join('\n')}\n  </g>`,
+    );
+  }
+  if (outerEls.length > 0) {
+    groups.push(
+      `  <g id="outer_perimeter" fill="none" stroke="#DC2626" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round">\n${outerEls.join('\n')}\n  </g>`,
+    );
+  }
+  if (includeLeads && leadEls.length > 0) {
+    groups.push(
+      `  <g id="lead_paths" fill="none" stroke="#D97706" stroke-width="0.08" stroke-linecap="round" stroke-linejoin="round">\n${leadEls.join('\n')}\n  </g>`,
+    );
+  }
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${plan.widthMm} ${plan.heightMm}" width="${plan.widthMm}mm" height="${plan.heightMm}mm">`,
+    ...groups,
+    '</svg>',
+    '',
+  ].join('\n');
 }

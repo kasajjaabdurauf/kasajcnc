@@ -107,6 +107,81 @@ export const HOLLOW_WALL_AREA_RATIO_MIN = 0.45;
 export const MIN_MICRO_FEATURE_MM2 = 1.6;
 export const MIN_STROKE_MM = 0.35;
 
+export type SourcePixelFormat = 'rgba8' | 'rgb8' | 'grayscale8' | 'indexed' | 'unknown';
+
+export interface SourceRasterMetadata {
+  originalWidth: number;
+  originalHeight: number;
+  pixelFormat: SourcePixelFormat;
+  dpiX: number | null;
+  dpiY: number | null;
+  aspectRatio: number;
+  fileSizeBytes?: number;
+  fileName?: string;
+  mimeType?: string;
+}
+
+export interface PreprocessingVersionRecord {
+  id: 'native' | 'global_proxy' | 'enhanced' | 'working_grid' | 'tiled_native';
+  label: string;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  sharpenApplied: boolean;
+  sharpenAmount: number;
+  smoothingRadiusPx: number;
+  purpose: string;
+}
+
+export interface SourceQualityDiagnostic {
+  sourceResolution: {
+    width: number;
+    height: number;
+    megapixels: number;
+  };
+  effectiveDesignResolution: {
+    width: number;
+    height: number;
+    megapixels: number;
+    bboxPx: { x: number; y: number; w: number; h: number };
+  };
+  estimatedEdgeSharpness: number;
+  fgBgContrast: number;
+  estimatedStrokeWidthRangePx: {
+    min: number;
+    median: number;
+    max: number;
+  };
+  smallestMeaningfulGapPx: number;
+  compressionArtifacts: number;
+  resamplingUsed: boolean;
+  resamplingReason: string;
+  resamplingFactor: number;
+  enhancementApplied: {
+    sharpening: boolean;
+    sharpeningAmount: number;
+    smoothing: boolean;
+    smoothingRadiusPx: number;
+    shadingNormalized: boolean;
+    polarityInverted: boolean;
+  };
+  tilingUsed: boolean;
+  tileCount: number;
+  tileOverlapPx: number;
+  metadata: SourceRasterMetadata;
+  versions: PreprocessingVersionRecord[];
+}
+
+export interface TilingSummary {
+  used: boolean;
+  tileCount: number;
+  activeTileCount: number;
+  overlapPx: number;
+  deduplicatedContours: number;
+}
+
+export type SharpenMode = 'off' | 'auto' | 'force';
+
 export interface VectorizeOptions {
   /** Edge-preserving pre-smoothing radius in source pixels (recommended 0.5–1.2px). */
   smoothingRadiusPx?: number;
@@ -138,8 +213,28 @@ export interface VectorizeOptions {
   contourFilter?: ContourFilterMode;
   /** Optional guarded similarity-clustering pass for rotated/translated repeated motifs. */
   normalizeRepeatedShapes?: boolean;
+  /** Optional source file metadata captured during image ingestion. */
+  sourceMetadata?: Partial<SourceRasterMetadata>;
+  /** Preserve native high-resolution pixels without downsampling (default true). */
+  preserveNativeResolution?: boolean;
+  /** Skip low-res upscaling entirely and run strictly at 1:1 native resolution. */
+  skipResampling?: boolean;
+  /** Sharpening policy: 'off' (default), 'auto' (blur-gated), or 'force'. */
+  sharpenMode?: SharpenMode;
+  /** Explicit sharpen amount (0..1) when sharpenMode is 'auto' or 'force'. */
+  sharpenAmount?: number;
+  /** Single-pass native max longest edge before tiled processing engages (default 2800). */
+  maxDirectPx?: number;
+  /** Enable overlapping tiled extraction for images above maxDirectPx (default true). */
+  enableTiling?: boolean;
+  /** Tile width/height in native pixels when tiling is active (default 1500). */
+  tileSizePx?: number;
+  /** Overlap margin in native pixels between adjacent tiles (default 200). */
+  tileOverlapPx?: number;
   /** Internal recursion guard when generating synchronized Dual-View SVGs. */
   _skipDualView?: boolean;
+  /** Internal recursion guard for tile sub-runs. */
+  _insideTileRun?: boolean;
 }
 
 export interface CncCircle {
@@ -196,7 +291,7 @@ export interface CncPreprocessResult {
   edt: Float32Array;
   /** Continuous sub-pixel grayscale ink intensity field (0..255). */
   inkField: Float32Array;
-  /** Optional upscaled & edge-preserving smoothed RGB buffer (3 bytes/px) for multi-color graphic mode. */
+  /** Optional edge-preserving RGB buffer (3 bytes/px) for multi-color graphic mode. */
   smoothedRgb: Uint8Array | null;
   isColorImage: boolean;
   shadingNormalized: boolean;
@@ -208,6 +303,10 @@ export interface CncPreprocessResult {
   upscaleFactor: number;
   otsuThreshold: number;
   smoothingRadiusPx: number;
+  sharpeningApplied?: boolean;
+  sharpeningAmount?: number;
+  polarityInverted?: boolean;
+  sourceDiagnostic?: SourceQualityDiagnostic;
 }
 
 export interface CncVectorResult {
@@ -249,4 +348,6 @@ export interface CncVectorResult {
   centerlineSvg: string | null;
   contourSvg: string | null;
   dualView: DualViewPayload | null;
+  sourceDiagnostic?: SourceQualityDiagnostic;
+  tilingSummary?: TilingSummary;
 }

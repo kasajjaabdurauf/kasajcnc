@@ -14,6 +14,7 @@ import {
   ScrollText,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   Upload,
   ZoomIn,
@@ -21,8 +22,8 @@ import {
 } from 'lucide-react';
 import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { triggerBlobDownload, triggerTextDownload } from '../api';
-import { planSheetCamToolpath } from '../engine/camToolpath';
-import { DxfVersion, exportCncSvgToDxf } from '../engine/dxfExporter';
+import { CutOrderMode, exportCamPlanToSvg, planSheetCamToolpath } from '../engine/camToolpath';
+import { DxfVersion, exportCamPlanToDxf, exportCncSvgToDxf } from '../engine/dxfExporter';
 import {
   buildExportFilename,
   ExportViewId,
@@ -43,6 +44,7 @@ import {
   SHEET_MATERIALS,
   SheetMaterialId,
 } from '../engine/sheetMaterials';
+import { extractImageFileMetadata } from '../engine/sourcePipeline';
 import { extractAnchorNodesFromPathD } from '../engine/svgPostprocess';
 import {
   CncVectorResult,
@@ -50,6 +52,8 @@ import {
   DualViewMode,
   EngineMode,
   RasterBuffer,
+  SharpenMode,
+  SourceRasterMetadata,
   SymmetryMode,
 } from '../engine/types';
 import { vectorizeCncRaster } from '../engine/vectorizer';
@@ -60,6 +64,7 @@ import {
   generateVectorForgePdfBytes,
   VectorForgePackSpecs,
 } from '../standalone/vectorForgePackBuilder';
+import { PreCleanupModal, PreCleanupModalMode } from './PreCleanupModal';
 import { ToolpathSimView } from './ToolpathSimView';
 
 const STANDARD_FINISHES = [
@@ -103,12 +108,20 @@ function extractOverlayAnchorNodes(svgXml: string): Array<{ x: number; y: number
   return nodes;
 }
 
-async function fileToRasterBuffer(file: File): Promise<{ raster: RasterBuffer; previewUrl: string }> {
+async function fileToRasterBuffer(file: File): Promise<{
+  raster: RasterBuffer;
+  previewUrl: string;
+  metadata: Partial<SourceRasterMetadata>;
+}> {
+  const arrayBuffer = await file.arrayBuffer();
+  const rawBytes = new Uint8Array(arrayBuffer);
+  const metadata = extractImageFileMetadata(rawBytes, file.name, file.type);
+
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
     reader.onerror = () => reject(new Error('Failed to load raster file.'));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(new Blob([rawBytes], { type: file.type || 'image/png' }));
   });
 
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -118,14 +131,16 @@ async function fileToRasterBuffer(file: File): Promise<{ raster: RasterBuffer; p
     el.src = dataUrl;
   });
 
-  const maxDim = 2000;
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-  const w = Math.max(24, Math.round(img.width * scale));
-  const h = Math.max(24, Math.round(img.height * scale));
+  // Preserve full native pixel dimensions without destructive downsampling
+  const w = Math.max(1, img.naturalWidth || img.width);
+  const h = Math.max(1, img.naturalHeight || img.height);
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Could not allocate native 2D canvas context for raster decode.');
+  }
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, w, h);
   ctx.drawImage(img, 0, 0, w, h);
@@ -133,7 +148,28 @@ async function fileToRasterBuffer(file: File): Promise<{ raster: RasterBuffer; p
   return {
     raster: { width: w, height: h, data: imgData.data },
     previewUrl: dataUrl,
+    metadata: {
+      ...metadata,
+      originalWidth: w,
+      originalHeight: h,
+      aspectRatio: h > 0 ? w / h : 1,
+    },
   };
+}
+
+async function rasterBufferToPngBlob(raster: RasterBuffer): Promise<Blob> {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, raster.width);
+  canvas.height = Math.max(1, raster.height);
+  const ctx = canvas.getContext('2d')!;
+  const imgData = new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height);
+  ctx.putImageData(imgData, 0, 0);
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => {
+      if (b) resolve(b);
+      else reject(new Error('PNG export failed.'));
+    }, 'image/png');
+  });
 }
 
 async function imageDataUrlToPngBytes(dataUrl: string): Promise<Uint8Array> {
@@ -174,6 +210,25 @@ export function VectorForgeWorkbench({
   const [sourcePreviewUrl, setSourcePreviewUrl] = useState<string>(() =>
     rasterBufferToDataUrl(SAMPLE_FIXTURES[0].buildBuffer()),
   );
+  const [rawUneditedRaster, setRawUneditedRaster] = useState<RasterBuffer>(() =>
+    SAMPLE_FIXTURES[0].buildBuffer(),
+  );
+  const [rawUneditedPreviewUrl, setRawUneditedPreviewUrl] = useState<string>(() =>
+    rasterBufferToDataUrl(SAMPLE_FIXTURES[0].buildBuffer()),
+  );
+
+  // Decoupled Pre-Cleanup Upload Handoff / Studio modal state
+  const [cleanupModalOpen, setCleanupModalOpen] = useState<boolean>(false);
+  const [cleanupModalMode, setCleanupModalMode] = useState<PreCleanupModalMode>('handoff');
+  const [sourceMetadata, setSourceMetadata] = useState<Partial<SourceRasterMetadata> | undefined>(
+    undefined,
+  );
+  const [pendingUpload, setPendingUpload] = useState<{
+    fileName: string;
+    raster: RasterBuffer;
+    previewUrl: string;
+    metadata?: Partial<SourceRasterMetadata>;
+  } | null>(null);
 
   // Zero-guesswork Material + Thickness + Machine Preset (Default: 2.0mm Mild Steel — Fiber Laser)
   const initialCamPreset = useMemo(
@@ -198,6 +253,8 @@ export function VectorForgeWorkbench({
   const [pierceDelayS, setPierceDelayS] = useState<number>(initialCamPreset.pierceDelayS);
   const [leadInType, setLeadInType] = useState<LeadInType>(initialCamPreset.leadInType);
   const [leadInLengthMm, setLeadInLengthMm] = useState<number>(initialCamPreset.leadInLengthMm);
+  const [leadOutLengthMm, setLeadOutLengthMm] = useState<number>(initialCamPreset.leadOutLengthMm);
+  const [cutOrder, setCutOrder] = useState<CutOrderMode>('score_inner_outer');
   const [postProcessor, setPostProcessor] = useState<PostProcessorId>(initialCamPreset.postProcessor);
   const [minBridgeMm, setMinBridgeMm] = useState<number>(initialCamPreset.minBridgeMm);
   const [minHoleMm, setMinHoleMm] = useState<number>(initialCamPreset.minHoleMm);
@@ -215,6 +272,7 @@ export function VectorForgeWorkbench({
   const [skipContourView, setSkipContourView] = useState<boolean>(false);
   const [normalizeRepeatedShapes, setNormalizeRepeatedShapes] = useState<boolean>(false);
   const [symmetryMode, setSymmetryMode] = useState<SymmetryMode>('none');
+  const [sharpenMode, setSharpenMode] = useState<SharpenMode>('off');
 
   // Inspection & export UI state (Advanced drawer closed by default)
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
@@ -259,6 +317,7 @@ export function VectorForgeWorkbench({
       setPierceDelayS(cfg.pierceDelayS);
       setLeadInType(cfg.leadInType);
       setLeadInLengthMm(cfg.leadInLengthMm);
+      setLeadOutLengthMm(cfg.leadOutLengthMm);
       setPostProcessor(cfg.postProcessor);
       setMinBridgeMm(cfg.minBridgeMm);
       setMinHoleMm(cfg.minHoleMm);
@@ -282,6 +341,9 @@ export function VectorForgeWorkbench({
         kerfMm,
         minBridgeMm,
         minHoleMm,
+        preserveNativeResolution: true,
+        sharpenMode,
+        sourceMetadata,
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Vectorization error');
@@ -302,9 +364,30 @@ export function VectorForgeWorkbench({
     kerfMm,
     minBridgeMm,
     minHoleMm,
+    sharpenMode,
+    sourceMetadata,
   ]);
 
   const result = useMemo(() => runVectorize(), [runVectorize]);
+
+  useEffect(() => {
+    if (result) {
+      (window as unknown as Record<string, unknown>).__VECTORFORGE_DEBUG__ = {
+        sourceDiagnostic: result.sourceDiagnostic ?? null,
+        tilingSummary: result.tilingSummary ?? null,
+        resolvedMode: result.resolvedMode,
+        widthMm: result.widthMm,
+        heightMm: result.heightMm,
+        outerCount: result.outerCount,
+        holeCount: result.holeCount,
+        featureCount: result.featureCount,
+        lineCount: result.lineCount,
+        circleCount: result.circleCount,
+        arcCount: result.arcCount,
+        bezierCount: result.bezierCount,
+      };
+    }
+  }, [result]);
 
   useEffect(() => {
     if (result?.dualView?.available) {
@@ -353,6 +436,10 @@ export function VectorForgeWorkbench({
       pierceDelayS,
       leadInType,
       leadInLengthMm,
+      leadOutLengthMm,
+      cutOrder,
+      minHoleMm,
+      minBridgeMm,
       postProcessor,
       tabsEnabled,
       tabWidthMm,
@@ -369,6 +456,10 @@ export function VectorForgeWorkbench({
     pierceDelayS,
     leadInType,
     leadInLengthMm,
+    leadOutLengthMm,
+    cutOrder,
+    minHoleMm,
+    minBridgeMm,
     postProcessor,
     tabsEnabled,
     tabWidthMm,
@@ -376,14 +467,23 @@ export function VectorForgeWorkbench({
     sheetHeightMm,
   ]);
 
+  const camSvgOutput = useMemo(() => {
+    if (camPlan) return exportCamPlanToSvg(camPlan);
+    return resolvedExport?.svg ?? '';
+  }, [camPlan, resolvedExport]);
+
   const handleSampleChange = (id: string) => {
     const sample = SAMPLE_FIXTURES.find((s) => s.id === id);
     if (!sample) return;
     setSelectedSampleId(sample.id);
     setSourceName(sample.name);
     const buf = sample.buildBuffer();
+    const url = rasterBufferToDataUrl(buf);
     setSourceRaster(buf);
-    setSourcePreviewUrl(rasterBufferToDataUrl(buf));
+    setSourcePreviewUrl(url);
+    setRawUneditedRaster(buf);
+    setRawUneditedPreviewUrl(url);
+    setSourceMetadata(undefined);
     setExportView('active');
   };
 
@@ -392,15 +492,51 @@ export function VectorForgeWorkbench({
     e.target.value = '';
     if (!file) return;
     try {
-      const { raster, previewUrl } = await fileToRasterBuffer(file);
-      setSelectedSampleId('');
-      setSourceName(file.name.replace(/\.[^.]+$/, ''));
-      setSourceRaster(raster);
-      setSourcePreviewUrl(previewUrl);
-      setExportView('active');
+      const { raster, previewUrl, metadata } = await fileToRasterBuffer(file);
+      setPendingUpload({
+        fileName: file.name.replace(/\.[^.]+$/, ''),
+        raster,
+        previewUrl,
+        metadata,
+      });
+      setCleanupModalMode('handoff');
+      setCleanupModalOpen(true);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not read image');
     }
+  };
+
+  const handleSendDirectFromModal = () => {
+    if (pendingUpload) {
+      setSelectedSampleId('');
+      setSourceName(pendingUpload.fileName);
+      setSourceRaster(pendingUpload.raster);
+      setSourcePreviewUrl(pendingUpload.previewUrl);
+      setRawUneditedRaster(pendingUpload.raster);
+      setRawUneditedPreviewUrl(pendingUpload.previewUrl);
+      setSourceMetadata(pendingUpload.metadata);
+      setPendingUpload(null);
+    } else {
+      setSourceRaster(rawUneditedRaster);
+      setSourcePreviewUrl(rawUneditedPreviewUrl);
+    }
+    setExportView('active');
+    setCleanupModalOpen(false);
+  };
+
+  const handleSendCleanedFromModal = (cleanedRaster: RasterBuffer, cleanedPreviewUrl: string) => {
+    if (pendingUpload) {
+      setSelectedSampleId('');
+      setSourceName(pendingUpload.fileName);
+      setRawUneditedRaster(pendingUpload.raster);
+      setRawUneditedPreviewUrl(pendingUpload.previewUrl);
+      setSourceMetadata(pendingUpload.metadata);
+      setPendingUpload(null);
+    }
+    setSourceRaster(cleanedRaster);
+    setSourcePreviewUrl(cleanedPreviewUrl);
+    setExportView('active');
+    setCleanupModalOpen(false);
   };
 
   const legacyPresetId =
@@ -447,10 +583,41 @@ export function VectorForgeWorkbench({
     }
     const filename = buildExportFilename(baseTitle, result.widthMm, resolvedExport.suffix, ext);
     if (ext === 'svg') {
-      triggerTextDownload(resolvedExport.svg, filename, 'image/svg+xml');
+      const svgOut = camPlan ? exportCamPlanToSvg(camPlan) : resolvedExport.svg;
+      triggerTextDownload(svgOut, filename, 'image/svg+xml');
     } else {
-      const dxf = exportCncSvgToDxf(resolvedExport.svg, dxfVersion);
+      const dxf = camPlan
+        ? exportCamPlanToDxf(camPlan, dxfVersion)
+        : exportCncSvgToDxf(resolvedExport.svg, dxfVersion);
       triggerTextDownload(dxf, filename, 'application/dxf');
+    }
+  };
+
+  const handleDownloadBoxSvgOrDxf = (
+    svgXml: string,
+    suffix: string,
+    ext: 'svg' | 'dxf',
+  ) => {
+    if (!result || !svgXml) return;
+    const baseTitle = packTitle.trim() || sourceName;
+    const filename = buildExportFilename(baseTitle, result.widthMm, suffix, ext);
+    if (ext === 'svg') {
+      triggerTextDownload(svgXml, filename, 'image/svg+xml');
+    } else {
+      triggerTextDownload(exportCncSvgToDxf(svgXml, dxfVersion), filename, 'application/dxf');
+    }
+  };
+
+  const handleDownloadSourceRasterPng = async () => {
+    try {
+      const pngBlob = await rasterBufferToPngBlob(sourceRaster);
+      const baseTitle = (packTitle.trim() || sourceName || 'source-raster').replace(/\s+/g, '-');
+      triggerBlobDownload(
+        pngBlob,
+        `${baseTitle}-${sourceRaster.width}x${sourceRaster.height}px.png`,
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Source raster download failed.');
     }
   };
 
@@ -676,7 +843,7 @@ export function VectorForgeWorkbench({
                 if (Number.isFinite(v) && v > 0) setTargetWidthMm(v);
               }}
               aria-label="Target width in millimeters"
-              className="w-10 bg-transparent text-[#111827] dark:text-[#F3F4F6] font-semibold outline-none"
+              className="w-14 bg-transparent text-[#111827] dark:text-[#F3F4F6] font-semibold outline-none"
             />
             <span className="text-[#6B7280] dark:text-[#9CA3AF]">mm</span>
           </label>
@@ -784,148 +951,185 @@ export function VectorForgeWorkbench({
           {/* Row 1: CAM Cutting & Lead-In Tuning */}
           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
             <span className="text-[#6B7280] dark:text-[#9CA3AF] font-semibold">CAM RULES:</span>
-            <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Kerf</span>
-              <input
-                type="number"
-                step="0.01"
-                min="0"
-                value={kerfMm}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v >= 0) setKerfMm(v);
-                }}
-                className="w-13 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-              <span className="text-[#6B7280]">mm</span>
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Feed</span>
-              <input
-                type="number"
-                step="100"
-                min="50"
-                value={feedRateMmMin}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) setFeedRateMmMin(v);
-                }}
-                className="w-15 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-              <span className="text-[#6B7280]">mm/m</span>
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Pierce</span>
-              <input
-                type="number"
-                step="0.05"
-                min="0"
-                value={pierceDelayS}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v >= 0) setPierceDelayS(v);
-                }}
-                className="w-13 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-              <span className="text-[#6B7280]">s</span>
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Lead-In</span>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Kerf</span>
+                <input
+                  type="number"
+                  data-testid="vf-cam-kerf"
+                  step="0.01"
+                  min="0"
+                  value={kerfMm}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0) setKerfMm(v);
+                  }}
+                  className="w-16 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+                <span className="text-[#6B7280]">mm</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Feed</span>
+                <input
+                  type="number"
+                  data-testid="vf-cam-feed"
+                  step="100"
+                  min="50"
+                  value={feedRateMmMin}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v > 0) setFeedRateMmMin(v);
+                  }}
+                  className="w-20 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+                <span className="text-[#6B7280]">mm/m</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Pierce</span>
+                <input
+                  type="number"
+                  data-testid="vf-cam-pierce"
+                  step="0.05"
+                  min="0"
+                  value={pierceDelayS}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0) setPierceDelayS(v);
+                  }}
+                  className="w-16 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+                <span className="text-[#6B7280]">s</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Lead-In</span>
+                <select
+                  data-testid="vf-cam-leadin-type"
+                  value={leadInType}
+                  onChange={(e) => setLeadInType(e.target.value as LeadInType)}
+                  className="px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+                >
+                  <option value="arc">Arc</option>
+                  <option value="linear">Linear</option>
+                </select>
+                <input
+                  type="number"
+                  data-testid="vf-cam-leadin-len"
+                  step="0.2"
+                  min="0.2"
+                  value={leadInLengthMm}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0) setLeadInLengthMm(v);
+                  }}
+                  className="w-16 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+                <span className="text-[#6B7280]">mm</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Lead-Out</span>
+                <input
+                  type="number"
+                  data-testid="vf-cam-leadout-len"
+                  step="0.2"
+                  min="0"
+                  value={leadOutLengthMm}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0) setLeadOutLengthMm(v);
+                  }}
+                  className="w-16 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+                <span className="text-[#6B7280]">mm</span>
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Order</span>
+                <select
+                  aria-label="Cut order"
+                  data-testid="vf-cam-cut-order"
+                  value={cutOrder}
+                  onChange={(e) => setCutOrder(e.target.value as CutOrderMode)}
+                  className="px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+                >
+                  <option value="score_inner_outer">Score → Inner → Outer</option>
+                  <option value="inner_outer_score">Inner → Outer → Score</option>
+                  <option value="shortest_path">Shortest Path</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">Bridge</span>
+                <input
+                  type="number"
+                  data-testid="vf-cam-bridge"
+                  step="0.1"
+                  min="0.1"
+                  value={minBridgeMm}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v > 0) setMinBridgeMm(v);
+                  }}
+                  className="w-14 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                <span className="text-[#6B7280] dark:text-[#9CA3AF]">MinØ</span>
+                <input
+                  type="number"
+                  data-testid="vf-cam-minhole"
+                  step="0.1"
+                  min="0.1"
+                  value={minHoleMm}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v > 0) setMinHoleMm(v);
+                  }}
+                  className="w-14 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] tabular-nums"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tabsEnabled}
+                  onChange={(e) => setTabsEnabled(e.target.checked)}
+                  className="accent-[#111827] dark:accent-[#F3F4F6]"
+                />
+                <span>Tabs</span>
+              </label>
+              {tabsEnabled && (
+                <input
+                  type="number"
+                  step="0.2"
+                  min="0.4"
+                  value={tabWidthMm}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v > 0.2) setTabWidthMm(v);
+                  }}
+                  aria-label="Tab width mm"
+                  className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
+                />
+              )}
               <select
-                value={leadInType}
-                onChange={(e) => setLeadInType(e.target.value as LeadInType)}
+                aria-label="Post-processor"
+                value={postProcessor}
+                onChange={(e) => setPostProcessor(e.target.value as PostProcessorId)}
+                className="max-w-[190px] px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] truncate"
+              >
+                {POST_PROCESSOR_OPTIONS.map((pp) => (
+                  <option key={pp.id} value={pp.id}>
+                    {pp.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="DXF Version"
+                value={dxfVersion}
+                onChange={(e) => setDxfVersion(e.target.value as DxfVersion)}
                 className="px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
               >
-                <option value="arc">Arc</option>
-                <option value="linear">Linear</option>
+                <option value="R14">DXF R14</option>
+                <option value="R12">DXF R12</option>
+                <option value="R2010">DXF R2010</option>
               </select>
-              <input
-                type="number"
-                step="0.2"
-                min="0.2"
-                value={leadInLengthMm}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v >= 0) setLeadInLengthMm(v);
-                }}
-                className="w-12 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-              <span className="text-[#6B7280]">mm</span>
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">Bridge</span>
-              <input
-                type="number"
-                step="0.1"
-                min="0.1"
-                value={minBridgeMm}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) setMinBridgeMm(v);
-                }}
-                className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-            </label>
-            <label className="flex items-center gap-1">
-              <span className="text-[#6B7280] dark:text-[#9CA3AF]">MinØ</span>
-              <input
-                type="number"
-                step="0.1"
-                min="0.1"
-                value={minHoleMm}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0) setMinHoleMm(v);
-                }}
-                className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-            </label>
-            <label className="inline-flex items-center gap-1 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={tabsEnabled}
-                onChange={(e) => setTabsEnabled(e.target.checked)}
-                className="accent-[#111827] dark:accent-[#F3F4F6]"
-              />
-              <span>Tabs</span>
-            </label>
-            {tabsEnabled && (
-              <input
-                type="number"
-                step="0.2"
-                min="0.4"
-                value={tabWidthMm}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (Number.isFinite(v) && v > 0.2) setTabWidthMm(v);
-                }}
-                aria-label="Tab width mm"
-                className="w-11 px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-              />
-            )}
-            <select
-              aria-label="Post-processor"
-              value={postProcessor}
-              onChange={(e) => setPostProcessor(e.target.value as PostProcessorId)}
-              className="max-w-[190px] px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] truncate"
-            >
-              {POST_PROCESSOR_OPTIONS.map((pp) => (
-                <option key={pp.id} value={pp.id}>
-                  {pp.label}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="DXF Version"
-              value={dxfVersion}
-              onChange={(e) => setDxfVersion(e.target.value as DxfVersion)}
-              className="px-1.5 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342]"
-            >
-              <option value="R14">DXF R14</option>
-              <option value="R12">DXF R12</option>
-              <option value="R2010">DXF R2010</option>
-            </select>
-          </div>
+            </div>
 
           {/* Row 2: Vectorizer Engine Modes & Sheet Bounds */}
           <div className="flex flex-wrap items-center gap-2 text-[11px] pt-2 border-t border-[#E5E7EB] dark:border-[#232C3B]">
@@ -1041,6 +1245,17 @@ export function VectorForgeWorkbench({
               <option value="mirror_x">Symmetry: Mirror X</option>
               <option value="mirror_y">Symmetry: Mirror Y</option>
               <option value="quad_mirror">Symmetry: Quad</option>
+            </select>
+            <select
+              aria-label="Edge sharpening mode"
+              data-testid="vf-sharpen-mode"
+              value={sharpenMode}
+              onChange={(e) => setSharpenMode(e.target.value as SharpenMode)}
+              className="px-2 py-0.5 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[11px]"
+            >
+              <option value="off">Sharpen: Off (Native)</option>
+              <option value="auto">Sharpen: Auto (Blur-Only)</option>
+              <option value="force">Sharpen: Force</option>
             </select>
           </div>
 
@@ -1296,11 +1511,37 @@ export function VectorForgeWorkbench({
           >
             {/* Source Raster Panel */}
             <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
-              <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between">
-                <span>SOURCE RASTER · {sourceName}</span>
-                <span>
-                  {result.originalWidth}×{result.originalHeight} px
-                </span>
+              <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between gap-2">
+                <span className="truncate">SOURCE RASTER · {sourceName}</span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="vf-open-precleanup"
+                    onClick={() => {
+                      setPendingUpload(null);
+                      setCleanupModalMode('cleanup');
+                      setCleanupModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                    title="Inspect and clean checkerboard or light artifacts before vectorizing"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    <span>Pre-Cleanup</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="vf-box-download-source-png"
+                    onClick={handleDownloadSourceRasterPng}
+                    className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                    title="Download preserved native-resolution source raster as PNG"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>PNG</span>
+                  </button>
+                  <span className="tabular-nums">
+                    {result.originalWidth}×{result.originalHeight} px
+                  </span>
+                </div>
               </div>
               <div className="flex-1 min-h-[420px] rounded-lg bg-[#FFFFFF] border border-[#E5E7EB] dark:border-[#232C3B] p-3 flex items-center justify-center">
                 <img
@@ -1314,9 +1555,42 @@ export function VectorForgeWorkbench({
             {dualViewMode === 'split' && result.dualView?.available ? (
               <>
                 <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
-                  <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between">
-                    <span>CENTERLINE VIEW</span>
-                    <span>SINGLE-PATH SCORE</span>
+                  <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between gap-2">
+                    <span className="truncate">CENTERLINE VIEW · SINGLE-PATH</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="vf-box-download-centerline-svg"
+                        onClick={() =>
+                          handleDownloadBoxSvgOrDxf(
+                            result.dualView!.centerlineSvg,
+                            'centerline',
+                            'svg',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                        title="Download Centerline View SVG"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>SVG</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="vf-box-download-centerline-dxf"
+                        onClick={() =>
+                          handleDownloadBoxSvgOrDxf(
+                            result.dualView!.centerlineSvg,
+                            'centerline',
+                            'dxf',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                        title="Download Centerline View DXF"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>DXF</span>
+                      </button>
+                    </div>
                   </div>
                   <div
                     className="rauf-svg-container rauf-svg-monochrome flex-1 min-h-[420px] rounded-lg bg-[#FFFFFF] border border-[#E5E7EB] dark:border-[#232C3B] p-3 flex items-center justify-center"
@@ -1324,9 +1598,42 @@ export function VectorForgeWorkbench({
                   />
                 </div>
                 <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
-                  <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between">
-                    <span>CONTOUR VIEW</span>
-                    <span>BOUNDARY WALLS</span>
+                  <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between gap-2">
+                    <span className="truncate">CONTOUR VIEW · BOUNDARY WALLS</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="vf-box-download-contour-svg"
+                        onClick={() =>
+                          handleDownloadBoxSvgOrDxf(
+                            result.dualView!.contourSvg,
+                            'contour',
+                            'svg',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                        title="Download Contour View SVG"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>SVG</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="vf-box-download-contour-dxf"
+                        onClick={() =>
+                          handleDownloadBoxSvgOrDxf(
+                            result.dualView!.contourSvg,
+                            'contour',
+                            'dxf',
+                          )
+                        }
+                        className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                        title="Download Contour View DXF"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>DXF</span>
+                      </button>
+                    </div>
                   </div>
                   <div
                     className="rauf-svg-container rauf-svg-monochrome flex-1 min-h-[420px] rounded-lg bg-[#FFFFFF] border border-[#E5E7EB] dark:border-[#232C3B] p-3 flex items-center justify-center"
@@ -1336,16 +1643,50 @@ export function VectorForgeWorkbench({
               </>
             ) : (
               <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 flex flex-col">
-                <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between">
-                  <span>
+                <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-[#9CA3AF] mb-2 flex items-center justify-between gap-2">
+                  <span className="truncate">
                     VECTOR OUTPUT ·{' '}
                     {result.dualView?.available
                       ? `${dualViewMode.toUpperCase()} (0.5px B&W)`
                       : 'HAIRLINE B&W'}
                   </span>
-                  <span>
-                    {result.widthMm.toFixed(1)} × {result.heightMm.toFixed(1)} mm
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="vf-box-download-vector-svg"
+                      onClick={() =>
+                        handleDownloadBoxSvgOrDxf(
+                          activeSvg,
+                          result.dualView?.available ? dualViewMode : 'vector',
+                          'svg',
+                        )
+                      }
+                      className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                      title="Download this Vector Output as SVG"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>SVG</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="vf-box-download-vector-dxf"
+                      onClick={() =>
+                        handleDownloadBoxSvgOrDxf(
+                          activeSvg,
+                          result.dualView?.available ? dualViewMode : 'vector',
+                          'dxf',
+                        )
+                      }
+                      className="inline-flex items-center gap-1 h-6 px-2 rounded bg-[#F7F7F8] dark:bg-[#1B2230] border border-[#E5E7EB] dark:border-[#2A3342] text-[10.5px] text-[#111827] dark:text-[#F3F4F6] hover:bg-[#EFEFF1] dark:hover:bg-[#232C3B] cursor-pointer"
+                      title="Download this Vector Output as DXF"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>DXF</span>
+                    </button>
+                    <span className="tabular-nums">
+                      {result.widthMm.toFixed(1)} × {result.heightMm.toFixed(1)} mm
+                    </span>
+                  </div>
                 </div>
                 <div
                   data-testid="vf-direct-svg-preview"
@@ -1424,18 +1765,57 @@ export function VectorForgeWorkbench({
         {resolvedExport && inspectTab === 'svg_xml' && (
           <div
             data-testid="vf-svg-xml-panel"
-            className="w-full max-w-[1100px] bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-4 flex flex-col max-h-[600px]"
+            className="w-full max-w-[1100px] flex flex-col gap-3 max-h-[680px]"
           >
-            <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#E5E7EB] dark:border-[#232C3B] font-mono text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
-              <span>CAM SVG XML · {resolvedExport.label}</span>
-              <span>{(resolvedExport.svg.length / 1024).toFixed(1)} KB</span>
+            {result?.sourceDiagnostic && (
+              <details
+                data-testid="vf-source-diagnostic-debug"
+                className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-3 font-mono text-[11px]"
+              >
+                <summary className="cursor-pointer select-none font-semibold text-[#111827] dark:text-[#F3F4F6]">
+                  Source Quality Diagnostic · {result.sourceDiagnostic.sourceResolution.width}×
+                  {result.sourceDiagnostic.sourceResolution.height}px · Resample:{' '}
+                  {result.sourceDiagnostic.resamplingUsed
+                    ? `${result.sourceDiagnostic.resamplingFactor}x`
+                    : '1:1 Native'}
+                  {result.sourceDiagnostic.tilingUsed
+                    ? ` · Tiled (${result.sourceDiagnostic.tileCount} active)`
+                    : ''}
+                </summary>
+                <pre className="mt-2 overflow-auto max-h-56 p-2.5 rounded-lg bg-[#F7F7F8] dark:bg-[#0B0F17] text-[10.5px] leading-relaxed text-[#111827] dark:text-[#E5E7EB]">
+                  {JSON.stringify(result.sourceDiagnostic, null, 2)}
+                </pre>
+              </details>
+            )}
+            <div className="bg-[#FFFFFF] dark:bg-[#121824] border border-[#E5E7EB] dark:border-[#232C3B] rounded-xl p-4 flex flex-col flex-1 min-h-0 max-h-[560px]">
+              <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#E5E7EB] dark:border-[#232C3B] font-mono text-[11px] text-[#6B7280] dark:text-[#9CA3AF]">
+                <span>
+                  CAM SVG XML (KERF-COMPENSATED) · {resolvedExport.label}
+                </span>
+                <span className="tabular-nums">{(camSvgOutput.length / 1024).toFixed(1)} KB</span>
+              </div>
+              <pre className="flex-1 overflow-auto p-3 rounded-lg bg-[#F7F7F8] dark:bg-[#0B0F17] font-mono text-[11px] leading-relaxed text-[#111827] dark:text-[#E5E7EB]">
+                {camSvgOutput}
+              </pre>
             </div>
-            <pre className="flex-1 overflow-auto p-3 rounded-lg bg-[#F7F7F8] dark:bg-[#0B0F17] font-mono text-[11px] leading-relaxed text-[#111827] dark:text-[#E5E7EB]">
-              {resolvedExport.svg}
-            </pre>
           </div>
         )}
       </main>
+
+      <PreCleanupModal
+        open={cleanupModalOpen}
+        mode={cleanupModalMode}
+        fileName={pendingUpload ? pendingUpload.fileName : sourceName}
+        rawRaster={pendingUpload ? pendingUpload.raster : rawUneditedRaster}
+        rawPreviewUrl={pendingUpload ? pendingUpload.previewUrl : rawUneditedPreviewUrl}
+        onSendDirect={handleSendDirectFromModal}
+        onSwitchToCleanup={() => setCleanupModalMode('cleanup')}
+        onSendCleaned={handleSendCleanedFromModal}
+        onClose={() => {
+          setPendingUpload(null);
+          setCleanupModalOpen(false);
+        }}
+      />
 
       {/* Bottom Engine & CAM Diagnostics Bar */}
       {result && (

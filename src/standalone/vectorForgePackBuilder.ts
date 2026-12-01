@@ -1,5 +1,5 @@
-import { planSheetCamToolpath, SheetCamPlan } from '../engine/camToolpath';
-import { exportCncSvgToDxf } from '../engine/dxfExporter';
+import { exportCamPlanToSvg, planSheetCamToolpath, SheetCamPlan } from '../engine/camToolpath';
+import { exportCamPlanToDxf, exportCncSvgToDxf } from '../engine/dxfExporter';
 import {
   buildExportFilename,
   ExportViewId,
@@ -225,6 +225,8 @@ export function buildVectorForgePackData(params: {
       min_hole_mm: specs.minHoleMm,
     },
     vector_engine: telemetry,
+    source_diagnostic: result.sourceDiagnostic || null,
+    tiling_summary: result.tilingSummary || null,
     hollow_text_detected: Boolean(result.hollowTextDetected),
     auto_grid_detected: result.autoGridDetected || null,
     cam_warnings: result.validation.warnings,
@@ -331,8 +333,6 @@ export async function generateVectorForgeFullPack(params: {
   });
 
   const resolved = resolveExportViewPayload({ exportView, dualViewMode, result });
-  const svgContent = resolved.svg;
-  const dxfContent = exportCncSvgToDxf(svgContent);
 
   const centerlineSvg = result.dualView?.available ? result.dualView.centerlineSvg : null;
   const contourSvg = result.dualView?.available ? result.dualView.contourSvg : null;
@@ -341,10 +341,13 @@ export async function generateVectorForgeFullPack(params: {
 
   const effectiveCamPlan =
     params.camPlan ??
-    planSheetCamToolpath(svgContent, {
+    planSheetCamToolpath(resolved.svg, {
       thicknessMm: specs.thicknessMm,
       kerfMm: specs.kerfMm,
     });
+
+  const svgContent = exportCamPlanToSvg(effectiveCamPlan);
+  const dxfContent = exportCamPlanToDxf(effectiveCamPlan);
 
   const { pdfBytes: jobSheetPdfBytes } = await generateVectorForgeJobSheetPdfBytes({
     sourceName,

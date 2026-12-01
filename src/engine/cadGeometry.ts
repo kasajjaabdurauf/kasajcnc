@@ -3703,10 +3703,11 @@ export function isMicroFeatureLoop(
   const bhMm = (maxY - minY) * scaleMm;
   const perimMm = perimPx * scaleMm;
   const strokeThickMm = perimMm > 1e-6 ? (2 * areaMm2) / perimMm : 0;
+  const equivDiamMm = 2 * Math.sqrt(Math.max(0, areaMm2) / Math.PI);
+  const circularity = perimMm > 1e-6 ? (4 * Math.PI * areaMm2) / (perimMm * perimMm) : 0;
 
   if (!isOuter) {
     if (options?.isProtectedText) {
-      const equivDiamMm = 2 * Math.sqrt(Math.max(0, areaMm2) / Math.PI);
       const minDimMm = Math.min(bwMm, bhMm);
       if (equivDiamMm < 0.35 || minDimMm < 0.35) {
         return true;
@@ -3723,6 +3724,11 @@ export function isMicroFeatureLoop(
       if (options.parentStrokeMm !== undefined && options.parentStrokeMm < 0.6) {
         return equivDiamMm < 0.35 || minDimMm < 0.35;
       }
+      return false;
+    }
+
+    // Genuine circular mounting/pilot holes (>= 0.7mm diameter) must NOT be deleted as speckle noise
+    if (!options?.isHollowText && pts.length >= 12 && circularity >= 0.86 && equivDiamMm >= 0.7) {
       return false;
     }
 

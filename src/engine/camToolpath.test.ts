@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { planSheetCamToolpath } from './camToolpath';
-import { exportCncSvgToDxf } from './dxfExporter';
+import { exportCamPlanToSvg, offsetPolygonMm, planSheetCamToolpath } from './camToolpath';
+import { exportCamPlanToDxf, exportCncSvgToDxf } from './dxfExporter';
 import { resolveSheetCamPreset, SHEET_MATERIALS } from './sheetMaterials';
 
 const SAMPLE_PLATE_SVG = `<?xml version="1.0" encoding="UTF-8"?>
@@ -129,4 +129,80 @@ test('pre-flight checks catch open contours, undersized holes, and micro-tabs + 
   assert.ok(dxfR12.includes('AC1009'));
   assert.ok(dxfR12.includes('$INSUNITS\n70\n4'));
   assert.ok(dxfR12.includes('POLYLINE'));
+});
+
+test('cutOrder modes reorder operations and custom minHoleMm/minBridgeMm trigger live warnings', () => {
+  const innerFirst = planSheetCamToolpath(SAMPLE_PLATE_SVG, {
+    cutOrder: 'inner_outer_score',
+    minHoleMm: 12, // r=5 circle has diameter 10mm < 12mm -> warning
+    minBridgeMm: 6, // gap between outer edge (x=10) & circle (x=25) is 15mm, gap between outer (x=110) and pocket (x=95) is 15mm, gap between nested pockets (68-55=13), circle (x=35) to rect (x=55) is 20
+  });
+  assert.deepEqual(
+    innerFirst.operations.map((o) => o.operationType),
+    ['cut_inner', 'cut_inner', 'cut_inner', 'cut_outer', 'score'],
+  );
+  assert.ok(innerFirst.checks.some((c) => c.category === 'min_hole' && c.title.includes('10.00')));
+
+  const narrowBridgeSvg = `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100mm" height="100mm">
+  <g id="outer_perimeter"><path d="M5 5 L95 5 L95 95 L5 95 Z" /></g>
+  <g id="inner_pockets">
+    <circle cx="30" cy="50" r="10" />
+    <circle cx="42" cy="50" r="10" />
+  </g>
+</svg>`;
+  // Wall gap between circles at (30,r=10) and (42,r=10) is 12 - 20? Wait: dist=12, gap=|12-20| -> overlapping! Let's place at 30 (r=10 -> right edge 40) and 51.5 (r=10 -> left edge 41.5): gap = 1.5mm
+  const bridgeSvg = narrowBridgeSvg.replace('cx="42"', 'cx="51.5"');
+  const bridgePlan = planSheetCamToolpath(bridgeSvg, { minBridgeMm: 2.5 });
+  assert.ok(bridgePlan.checks.some((c) => c.category === 'thin_bridge'));
+});
+
+test('offsetPolygonMm repairs concave bowtie spikes and exportCamPlanToSvg/Dxf match SheetCamPlan', () => {
+  // Concave U-shape with a narrow pinch where large inward offset would cross itself
+  const uShape = [
+    { x: 0, y: 0 },
+    { x: 40, y: 0 },
+    { x: 40, y: 40 },
+    { x: 25, y: 40 },
+    { x: 24, y: 12 },
+    { x: 16, y: 12 },
+    { x: 15, y: 40 },
+    { x: 0, y: 40 },
+  ];
+  const offset = offsetPolygonMm(uShape, -3.5);
+  assert.ok(offset === null || offset.length >= 3);
+  if (offset) {
+    // Check no self-intersection remains
+    const segCross = (a1: any, a2: any, b1: any, b2: any) => {
+      const ccw = (p1: any, p2: any, p3: any) =>
+        (p2.x - p1.x) * (p3.y - p1.y) - (p2.y - p1.y) * (p3.x - p1.x);
+      const d1 = ccw(b1, b2, a1);
+      const d2 = ccw(b1, b2, a2);
+      const d3 = ccw(a1, a2, b1);
+      const d4 = ccw(a1, a2, b2);
+      return ((d1 > 1e-6 && d2 < -1e-6) || (d1 < -1e-6 && d2 > 1e-6)) &&
+        ((d3 > 1e-6 && d4 < -1e-6) || (d3 < -1e-6 && d4 > 1e-6));
+    };
+    let crosses = false;
+    for (let i = 0; i < offset.length; i++) {
+      for (let j = i + 2; j < offset.length; j++) {
+        if (i === 0 && j === offset.length - 1) continue;
+        if (segCross(offset[i], offset[(i + 1) % offset.length], offset[j], offset[(j + 1) % offset.length])) {
+          crosses = true;
+        }
+      }
+    }
+    assert.equal(crosses, false);
+  }
+
+  const plan = planSheetCamToolpath(SAMPLE_PLATE_SVG, { kerfMm: 0.6, leadInLengthMm: 2.0 });
+  const camSvg = exportCamPlanToSvg(plan);
+  assert.ok(camSvg.includes('id="lead_paths"'));
+  assert.ok(camSvg.includes('r="4.700"')); // 5.0 - 0.3 kerf radius
+
+  const camDxf = exportCamPlanToDxf(plan, 'R14');
+  assert.ok(camDxf.includes('LEAD_PATHS'));
+  assert.ok(camDxf.includes('INNER_POCKET'));
+  assert.ok(camDxf.includes('OUTER_CUT'));
+  assert.ok(camDxf.includes('4.7')); // kerf-compensated circle radius
 });
