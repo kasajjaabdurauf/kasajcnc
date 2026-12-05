@@ -216,13 +216,45 @@ export interface GeometryGroupRecord {
   entityIds: string[];
 }
 
+export interface InstanceTransform {
+  x: number;
+  y: number;
+  scaleX: number;
+  scaleY: number;
+  rotationDeg: number;
+  mirrorX?: boolean;
+  mirrorY?: boolean;
+}
+
+export interface MotifDefinition {
+  id: string;
+  name?: string;
+  layer: CncLayerName;
+  origin: Point;
+  widthMm: number;
+  heightMm: number;
+  entities: PrimitiveGeometryEntity[];
+}
+
+export interface MotifInstanceRef {
+  id: string;
+  motifId: string;
+  layer?: CncLayerName;
+  transform: InstanceTransform;
+  tileRow?: number;
+  tileCol?: number;
+}
+
 export interface VectorDocumentMetadata {
   resolvedMode?: ResolvedMode;
   isLineArt?: boolean;
   hollowTextDetected?: boolean;
+  estimatedStrokeWidthMm?: number;
   symmetryMode?: SymmetryMode;
   tileRepeatApplied?: boolean;
   autoGridDetected?: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
+  sourceKind?: 'raster' | 'svg_vector' | 'dxf_vector' | 'pdf_vector' | 'pdf_raster';
+  originalUnits?: string;
 }
 
 export interface VectorDocument {
@@ -236,6 +268,8 @@ export interface VectorDocument {
   rootIds: string[];
   groups: GeometryGroupRecord[];
   relationships: GeometryRelationship[];
+  motifDefinitions?: MotifDefinition[];
+  motifInstances?: MotifInstanceRef[];
   metadata: VectorDocumentMetadata;
 }
 
@@ -815,8 +849,8 @@ export function svgPathDToSubpaths(
       cx = nx;
       cy = ny;
     } else if (uc === 'T') {
-      const qx = lastQuadCp ? 2 * cx - lastQuadCp.x : cx;
-      const qy = lastQuadCp ? 2 * cy - lastQuadCp.y : cy;
+      const qx: number = lastQuadCp ? 2 * cx - lastQuadCp.x : cx;
+      const qy: number = lastQuadCp ? 2 * cy - lastQuadCp.y : cy;
       const nx = nextNum() + (isRel ? cx : 0);
       const ny = nextNum() + (isRel ? cy : 0);
       segments.push({
@@ -1429,8 +1463,14 @@ export function populateDocumentRelationships(
     targetId: string,
     metadata?: Record<string, string | number | boolean>,
   ) => {
-    if (sourceId === targetId) return;
-    const key = `${type}:${sourceId}->${targetId}`;
+    const isIntraContourSeg =
+      sourceId === targetId &&
+      metadata !== undefined &&
+      metadata.segA !== undefined &&
+      metadata.segB !== undefined;
+    if (sourceId === targetId && !isIntraContourSeg) return;
+    const suffix = isIntraContourSeg ? `:${metadata!.segA}-${metadata!.segB}` : '';
+    const key = `${type}:${sourceId}->${targetId}${suffix}`;
     if (seen.has(key)) return;
     seen.add(key);
     rels.push({ id: `rel-${seq++}`, type, sourceId, targetId, metadata });
@@ -1548,9 +1588,12 @@ export function populateDocumentRelationships(
     }
   }
 
-  // 4. Coincident centerline endpoints to contours/adjacent centerlines (bounded O(n^2) for <= 80 items)
+  // 4. Coincident / tangent endpoints among open lines & circular arcs (bounded O(n^2) for <= 64 items)
   const openLines = prims.filter(
     (e): e is LineEntity => e.kind === 'line',
+  );
+  const openArcs = prims.filter(
+    (e): e is CircularArcEntity => e.kind === 'circular_arc',
   );
   for (let i = 0; i < openLines.length && i < 64; i++) {
     for (let j = i + 1; j < openLines.length && j < 64; j++) {
@@ -1572,6 +1615,36 @@ export function populateDocumentRelationships(
           (la * lb);
         if (dot >= 0.998) pushRel('parallel', a.id, b.id);
         else if (dot <= 0.03) pushRel('perpendicular', a.id, b.id);
+      }
+    }
+    for (let k = 0; k < openArcs.length && k < 64; k++) {
+      const ln = openLines[i];
+      const arc = openArcs[k];
+      const la = segLen(ln.from, ln.to);
+      if (la <= 1e-4 || arc.r <= 1e-4) continue;
+      const lx = (ln.to.x - ln.from.x) / la;
+      const ly = (ln.to.y - ln.from.y) / la;
+      const checkEndpoint = (pt: Point) => {
+        const rx = (pt.x - arc.cx) / arc.r;
+        const ry = (pt.y - arc.cy) / arc.r;
+        // Tangent iff line direction is perpendicular to radius at contact point
+        if (Math.abs(lx * rx + ly * ry) <= 0.04) {
+          pushRel('tangent', ln.id, arc.id);
+        }
+      };
+      if (
+        Math.hypot(ln.from.x - arc.from.x, ln.from.y - arc.from.y) <= 0.05 ||
+        Math.hypot(ln.to.x - arc.from.x, ln.to.y - arc.from.y) <= 0.05
+      ) {
+        pushRel('coincident', ln.id, arc.id);
+        checkEndpoint(arc.from);
+      }
+      if (
+        Math.hypot(ln.from.x - arc.to.x, ln.from.y - arc.to.y) <= 0.05 ||
+        Math.hypot(ln.to.x - arc.to.x, ln.to.y - arc.to.y) <= 0.05
+      ) {
+        pushRel('coincident', ln.id, arc.id);
+        checkEndpoint(arc.to);
       }
     }
   }
@@ -1734,6 +1807,148 @@ export function createContourOrCompoundFromPath(
   };
 }
 
+export function instanceTransformToMatrix2D(tx: InstanceTransform): Matrix2D {
+  const rad = (tx.rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = tx.scaleX * (tx.mirrorX ? -1 : 1);
+  const sy = tx.scaleY * (tx.mirrorY ? -1 : 1);
+  return [cos * sx, sin * sx, -sin * sy, cos * sy, tx.x, tx.y];
+}
+
+export function matrix2DToInstanceTransform(m: Matrix2D): InstanceTransform {
+  const sxMag = Math.hypot(m[0], m[1]) || 1;
+  const det = matrixDeterminant(m);
+  const sySign = det < 0 ? -1 : 1;
+  const syMag = Math.hypot(m[2], m[3]) || 1;
+  const rotRad = Math.atan2(m[1], m[0]);
+  return {
+    x: m[4],
+    y: m[5],
+    scaleX: sxMag,
+    scaleY: syMag,
+    rotationDeg: (rotRad * 180) / Math.PI,
+    mirrorX: false,
+    mirrorY: sySign < 0,
+  };
+}
+
+export function compileMotifDefinitionsToEntities(
+  motifDefinitions: MotifDefinition[],
+  motifInstances: MotifInstanceRef[],
+): GeometryEntity[] {
+  const out: GeometryEntity[] = [];
+  const defMap = new Map<string, MotifDefinition>();
+  for (const def of motifDefinitions) {
+    defMap.set(def.id, def);
+    if (def.entities.length === 1) {
+      const single = { ...def.entities[0], id: def.id, parentId: '__proto__' as const };
+      out.push(single);
+    } else if (def.entities.length > 1) {
+      const childIds: string[] = [];
+      for (let i = 0; i < def.entities.length; i++) {
+        const ce = { ...def.entities[i], parentId: def.id };
+        childIds.push(ce.id);
+        out.push(ce);
+      }
+      const grp: GroupEntity = {
+        id: def.id,
+        kind: 'group',
+        name: def.name,
+        layer: def.layer,
+        parentId: '__proto__',
+        transform: identityMatrix(),
+        childIds,
+        semantic: { role: 'motif_master' },
+        manufacturing: {
+          layer: def.layer,
+          operationType: layerToOperationType(def.layer),
+        },
+      };
+      out.push(grp);
+    }
+  }
+  for (const inst of motifInstances) {
+    const def = defMap.get(inst.motifId);
+    const layer = inst.layer ?? def?.layer ?? 'inner_pockets';
+    const mat = instanceTransformToMatrix2D(inst.transform);
+    out.push({
+      id: inst.id,
+      kind: 'instance',
+      layer,
+      sourceId: inst.motifId,
+      transform: mat,
+      mirrored: Boolean(inst.transform.mirrorX || inst.transform.mirrorY || matrixHasOddReflection(mat)),
+      tileRow: inst.tileRow,
+      tileCol: inst.tileCol,
+      semantic: { role: 'motif_instance' },
+      manufacturing: {
+        layer,
+        operationType: layerToOperationType(layer),
+      },
+    });
+  }
+  return out;
+}
+
+export function extractMotifCatalogFromEntities(entities: GeometryEntity[]): {
+  motifDefinitions: MotifDefinition[];
+  motifInstances: MotifInstanceRef[];
+} {
+  const entMap = new Map<string, GeometryEntity>();
+  for (const e of entities) entMap.set(e.id, e);
+  const motifDefinitions: MotifDefinition[] = [];
+  const motifInstances: MotifInstanceRef[] = [];
+
+  for (const ent of entities) {
+    if (ent.parentId === '__proto__') {
+      const prims: PrimitiveGeometryEntity[] = [];
+      if (ent.kind === 'group') {
+        for (const cid of ent.childIds) {
+          const child = entMap.get(cid);
+          if (child && child.kind !== 'group' && child.kind !== 'instance') {
+            prims.push(child);
+          }
+        }
+      } else if (ent.kind !== 'instance') {
+        prims.push(ent);
+      }
+      if (prims.length > 0) {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const p of prims) {
+          const b = computePrimitiveBoundsMm(p);
+          if (b.minX < minX) minX = b.minX;
+          if (b.minY < minY) minY = b.minY;
+          if (b.maxX > maxX) maxX = b.maxX;
+          if (b.maxY > maxY) maxY = b.maxY;
+        }
+        motifDefinitions.push({
+          id: ent.id,
+          name: ent.kind === 'group' ? ent.name : undefined,
+          layer: ent.layer,
+          origin: { x: Number.isFinite(minX) ? minX : 0, y: Number.isFinite(minY) ? minY : 0 },
+          widthMm: Number.isFinite(maxX - minX) ? maxX - minX : 0,
+          heightMm: Number.isFinite(maxY - minY) ? maxY - minY : 0,
+          entities: prims,
+        });
+      }
+    } else if (ent.kind === 'instance') {
+      motifInstances.push({
+        id: ent.id,
+        motifId: ent.sourceId,
+        layer: ent.layer,
+        transform: matrix2DToInstanceTransform(ent.transform),
+        tileRow: ent.tileRow,
+        tileCol: ent.tileCol,
+      });
+    }
+  }
+  return { motifDefinitions, motifInstances };
+}
+
 export function buildVectorDocument(params: {
   widthMm: number;
   heightMm: number;
@@ -1742,9 +1957,14 @@ export function buildVectorDocument(params: {
   entities: GeometryEntity[];
   groups?: GeometryGroupRecord[];
   relationships?: GeometryRelationship[];
+  motifDefinitions?: MotifDefinition[];
+  motifInstances?: MotifInstanceRef[];
   metadata?: VectorDocumentMetadata;
 }): VectorDocument {
-  const entities = params.entities;
+  const entities =
+    params.motifDefinitions && params.motifDefinitions.length > 0 && params.entities.length === 0
+      ? compileMotifDefinitionsToEntities(params.motifDefinitions, params.motifInstances ?? [])
+      : params.entities;
   const rootIds = entities.filter((e) => !e.parentId).map((e) => e.id);
   const groups: GeometryGroupRecord[] =
     params.groups ??
@@ -1758,6 +1978,8 @@ export function buildVectorDocument(params: {
         entityIds: [...g.childIds],
       }));
 
+  const catalog = extractMotifCatalogFromEntities(entities);
+
   const doc: VectorDocument = {
     version: 1,
     units: 'mm',
@@ -1769,10 +1991,82 @@ export function buildVectorDocument(params: {
     rootIds,
     groups,
     relationships: [],
+    ...(catalog.motifDefinitions.length > 0
+      ? {
+          motifDefinitions: catalog.motifDefinitions,
+          motifInstances: catalog.motifInstances,
+        }
+      : params.motifDefinitions
+        ? {
+            motifDefinitions: params.motifDefinitions,
+            motifInstances: params.motifInstances ?? [],
+          }
+        : {}),
     metadata: params.metadata ?? {},
   };
   doc.relationships = populateDocumentRelationships(doc, params.relationships ?? []);
   return doc;
+}
+
+/**
+ * Pure uniform affine width scaling on canonical VectorDocument without re-running raster tracing.
+ * Scales primitive geometry, Group/Instance translation components, and document bounds cleanly.
+ */
+export function scaleVectorDocument(doc: VectorDocument, nextWidthMm: number): VectorDocument {
+  const curW = Math.max(1e-4, doc.widthMm);
+  const safeTargetW = Math.max(1, nextWidthMm);
+  const s = safeTargetW / curW;
+  if (Math.abs(s - 1) <= 1e-6) return doc;
+
+  const sMat = scaleMatrix(s, s);
+  const scaleTxTranslation = (m: Matrix2D): Matrix2D => [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s];
+
+  const scaledEntities: GeometryEntity[] = doc.entities.map((ent) => {
+    if (ent.kind === 'group') {
+      return {
+        ...ent,
+        transform: scaleTxTranslation(ent.transform),
+      };
+    }
+    if (ent.kind === 'instance') {
+      return {
+        ...ent,
+        transform: scaleTxTranslation(ent.transform),
+      };
+    }
+    const scaledPrim = transformPrimitiveEntity(ent, sMat);
+    if (ent.transform) {
+      scaledPrim.transform = scaleTxTranslation(ent.transform);
+    }
+    return scaledPrim;
+  });
+
+  const meta = doc.metadata
+    ? {
+        ...doc.metadata,
+        ...(doc.metadata.estimatedStrokeWidthMm !== undefined
+          ? { estimatedStrokeWidthMm: Number((doc.metadata.estimatedStrokeWidthMm * s).toFixed(4)) }
+          : {}),
+        ...(doc.metadata.autoGridDetected
+          ? {
+              autoGridDetected: {
+                ...doc.metadata.autoGridDetected,
+                dxMm: Number((doc.metadata.autoGridDetected.dxMm * s).toFixed(4)),
+                dyMm: Number((doc.metadata.autoGridDetected.dyMm * s).toFixed(4)),
+              },
+            }
+          : {}),
+      }
+    : {};
+
+  return buildVectorDocument({
+    widthMm: safeTargetW,
+    heightMm: doc.heightMm * s,
+    decimals: doc.decimals,
+    solidContour: doc.solidContour,
+    entities: scaledEntities,
+    metadata: meta,
+  });
 }
 
 // ============================================================================
@@ -1953,6 +2247,11 @@ export function serializeVectorDocumentToSvg(doc: VectorDocument): string {
     outerPrimitives.length > 0 &&
     outerPrimitives.every((e) => Boolean(e.manufacturing.fill && e.manufacturing.fill !== 'none'));
 
+  const instanceCount = doc.entities.reduce((n, e) => (e.kind === 'instance' ? n + 1 : n), 0);
+  const useSvgDefsInstancing = instanceCount >= 12;
+  const emittedProtoDefs = new Set<string>();
+  const defBlocks: string[] = [];
+
   const renderNodeLines = (
     ent: GeometryEntity,
     indent: string,
@@ -1998,14 +2297,30 @@ export function serializeVectorDocumentToSvg(doc: VectorDocument): string {
     if (ent.kind === 'instance') {
       const source = entityMap.get(ent.sourceId);
       if (!source) return [];
-      const childOut = renderNodeLines(source, `${indent}  `, ent.layer ?? source.layer, depth + 1);
-      if (childOut.length === 0) return [];
       const mirAttr = ent.mirrored ? ' data-vf-mirrored="true"' : '';
       const tileAttr =
         ent.tileRow !== undefined && ent.tileCol !== undefined
           ? ` data-vf-tile="${ent.tileRow},${ent.tileCol}"`
           : '';
       const txAttr = ` transform="${matrixToSvgTransform(ent.transform, 5)}"`;
+      if (useSvgDefsInstancing) {
+        const defId = `vf-motif-${ent.sourceId}`;
+        if (!emittedProtoDefs.has(defId)) {
+          emittedProtoDefs.add(defId);
+          const defLines = renderNodeLines(source, '      ', ent.layer ?? source.layer, depth + 1);
+          if (defLines.length > 0) {
+            defBlocks.push(`    <g id="${defId}">\n${defLines.map((d) => d.text).join('\n')}\n    </g>`);
+          }
+        }
+        return [
+          {
+            bucket: normalizeCanonicalLayerGroup(ent.layer ?? source.layer),
+            text: `${indent}<use href="#${defId}" data-vf-instance-of="${ent.sourceId}"${mirAttr}${tileAttr}${txAttr} />`,
+          },
+        ];
+      }
+      const childOut = renderNodeLines(source, `${indent}  `, ent.layer ?? source.layer, depth + 1);
+      if (childOut.length === 0) return [];
       return childOut.map((item) => ({
         bucket: item.bucket,
         text: `${indent}<g data-vf-instance-of="${ent.sourceId}"${mirAttr}${tileAttr}${txAttr}>\n${item.text}\n${indent}</g>`,
@@ -2044,6 +2359,9 @@ export function serializeVectorDocumentToSvg(doc: VectorDocument): string {
     return `  <g ${attrs}>\n${items.join('\n')}\n  </g>`;
   };
 
+  const defsSection =
+    defBlocks.length > 0 ? `  <defs>\n${defBlocks.join('\n')}\n  </defs>` : '';
+
   const layers = [
     serializeGroup('outer_perimeter'),
     serializeGroup('inner_pockets'),
@@ -2053,6 +2371,7 @@ export function serializeVectorDocumentToSvg(doc: VectorDocument): string {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${wStr} ${hStr}" width="${wStr}mm" height="${hStr}mm">`,
+    ...(defsSection ? [defsSection] : []),
     layers,
     '</svg>',
     '',
@@ -2064,18 +2383,54 @@ export function serializeVectorDocumentToSvg(doc: VectorDocument): string {
 // ============================================================================
 
 function readXmlAttr(attrs: string, name: string): string | null {
-  const re = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"`, 'i');
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
   const m = attrs.match(re);
-  return m ? m[1] : null;
+  return m ? (m[1] ?? m[2] ?? '') : null;
+}
+
+function parseSvgLengthToMm(
+  raw: string | null,
+): { valueMm: number; rawNum: number; unit: string } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.endsWith('%')) return null;
+  const m = trimmed.match(/^([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)\s*(mm|cm|in|pt|pc|px)?$/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = (m[2] ?? 'px').toLowerCase();
+  const factor =
+    unit === 'mm'
+      ? 1
+      : unit === 'cm'
+        ? 10
+        : unit === 'in'
+          ? 25.4
+          : unit === 'pt'
+            ? 25.4 / 72
+            : unit === 'pc'
+              ? 25.4 / 6
+              : 25.4 / 96;
+  return { valueMm: num * factor, rawNum: num, unit: m[2] ? unit : 'px' };
 }
 
 function normalizeImportedLayer(id: string | null): CncLayerName {
   if (!id) return 'outer_perimeter';
-  const low = id.toLowerCase();
+  const low = id.toLowerCase().trim();
   if (low === 'outer_perimeter' || low === 'outer_profile') return low as CncLayerName;
   if (low === 'inner_pockets' || low === 'holes') return low as CncLayerName;
   if (low === 'centerlines_score' || low === 'centerlines' || low === 'features') {
     return low as CncLayerName;
+  }
+  if (/^(outer|perimeter|cutout_outer|profile|outline|cut_outer)/.test(low)) {
+    return 'outer_perimeter';
+  }
+  if (/^(inner|hole|pocket|cut_inner|interior|slot)/.test(low)) {
+    return 'inner_pockets';
+  }
+  if (/^(score|etch|engrave|centerline|center|fold|bend|mark|scribe)/.test(low)) {
+    return 'centerlines_score';
   }
   return 'outer_perimeter';
 }
@@ -2087,24 +2442,57 @@ interface SvgTokenTag {
 }
 
 /**
- * Parses SVG XML cleanly (preserving groups, transforms, compound fill-rule paths, arcs, Beziers,
- * circles, ellipses, lines, polylines, polygons, rects, and instance metadata) into a canonical `VectorDocument`.
+ * Parses SVG XML cleanly (preserving groups, transforms, `<defs>`/`<use>` instances, physical SVG units,
+ * compound fill-rule paths, arcs, Beziers, circles, ellipses, lines, polylines, polygons, and rects)
+ * into a canonical `VectorDocument` normalized in `mm`.
  */
 export function importSvgToVectorDocument(svgXml: string): VectorDocument {
   const svgTag = svgXml.match(/<svg\b([^>]*)>/i);
-  const vbAttr = svgTag ? readXmlAttr(svgTag[1], 'viewBox') : null;
-  const vbParts = (vbAttr ?? '0 0 100 100').trim().split(/[\s,]+/).map(Number);
-  const widthMm =
-    Number.isFinite(vbParts[2]) && vbParts[2] > 0
-      ? vbParts[2]
-      : parseFloat(readXmlAttr(svgTag?.[1] ?? '', 'width') ?? '100') || 100;
-  const heightMm =
-    Number.isFinite(vbParts[3]) && vbParts[3] > 0
-      ? vbParts[3]
-      : parseFloat(readXmlAttr(svgTag?.[1] ?? '', 'height') ?? '100') || 100;
+  const svgAttrs = svgTag?.[1] ?? '';
+  const vbAttr = svgTag ? readXmlAttr(svgAttrs, 'viewBox') : null;
+  const vbRaw = vbAttr ? vbAttr.trim().split(/[\s,]+/).map(Number) : [];
+  const hasViewBox =
+    vbRaw.length >= 4 &&
+    vbRaw.slice(0, 4).every((n) => Number.isFinite(n)) &&
+    vbRaw[2] > 0 &&
+    vbRaw[3] > 0;
+
+  const wLen = parseSvgLengthToMm(svgTag ? readXmlAttr(svgAttrs, 'width') : null);
+  const hLen = parseSvgLengthToMm(svgTag ? readXmlAttr(svgAttrs, 'height') : null);
+
+  const vbMinX = hasViewBox ? vbRaw[0] : 0;
+  const vbMinY = hasViewBox ? vbRaw[1] : 0;
+  const vbW = hasViewBox ? vbRaw[2] : (wLen?.rawNum ?? 100);
+  const vbH = hasViewBox ? vbRaw[3] : (hLen?.rawNum ?? 100);
+
+  let widthMm: number;
+  let heightMm: number;
+  if (wLen && hLen) {
+    widthMm = wLen.valueMm;
+    heightMm = hLen.valueMm;
+  } else if (wLen) {
+    widthMm = wLen.valueMm;
+    heightMm = widthMm * (vbH / Math.max(1e-6, vbW));
+  } else if (hLen) {
+    heightMm = hLen.valueMm;
+    widthMm = heightMm * (vbW / Math.max(1e-6, vbH));
+  } else {
+    // Only viewBox provided: assume CSS 96dpi px unless already sized cleanly
+    widthMm = vbW * (25.4 / 96);
+    heightMm = vbH * (25.4 / 96);
+  }
+
+  const userScaleX = widthMm / Math.max(1e-6, vbW);
+  const userScaleY = heightMm / Math.max(1e-6, vbH);
+  const needsUnitRescale =
+    Math.abs(userScaleX - 1) > 1e-5 ||
+    Math.abs(userScaleY - 1) > 1e-5 ||
+    Math.abs(vbMinX) > 1e-5 ||
+    Math.abs(vbMinY) > 1e-5;
 
   const entities: GeometryEntity[] = [];
   const prototypeMap = new Map<string, GeometryEntity>();
+  const defsById = new Map<string, GeometryEntity[]>();
   let nextId = 1;
   const genId = (prefix: string) => `${prefix}-${nextId++}`;
 
@@ -2114,8 +2502,16 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
     fillRule?: 'evenodd' | 'nonzero';
     stroke?: string;
     dashed?: boolean;
+    inDefs?: boolean;
+    defGroupId?: string;
     groupEntity?: GroupEntity;
-    instanceMeta?: { sourceId: string; transform: Matrix2D; mirrored: boolean; tileRow?: number; tileCol?: number };
+    instanceMeta?: {
+      sourceId: string;
+      transform: Matrix2D;
+      mirrored: boolean;
+      tileRow?: number;
+      tileCol?: number;
+    };
     collectedChildIds: string[];
   }
 
@@ -2126,8 +2522,18 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
     },
   ];
 
-  const attachToParentOrRoot = (ent: GeometryEntity) => {
+  const attachToParentOrRoot = (ent: GeometryEntity, xmlElementId?: string | null) => {
     const top = stack[stack.length - 1];
+    if (top.inDefs) {
+      if (top.defGroupId) {
+        const list = defsById.get(top.defGroupId) ?? [];
+        list.push(ent);
+        defsById.set(top.defGroupId, list);
+      } else if (xmlElementId) {
+        defsById.set(xmlElementId, [ent]);
+      }
+      return;
+    }
     if (top.groupEntity) {
       ent.parentId = top.groupEntity.id;
       top.groupEntity.childIds.push(ent.id);
@@ -2154,6 +2560,10 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
     if (tok.tagName === 'svg' || tok.tagName === '?xml') continue;
 
     if (tok.kind === 'close') {
+      if (tok.tagName === 'defs' && stack.length > 1 && stack[stack.length - 1].inDefs) {
+        stack.pop();
+        continue;
+      }
       if (tok.tagName === 'g' && stack.length > 1) {
         const frame = stack.pop()!;
         if (frame.instanceMeta && frame.collectedChildIds.length > 0) {
@@ -2220,14 +2630,113 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
     const parent = stack[stack.length - 1];
     const curLayer = parent.layer;
 
+    if (tok.tagName === 'defs') {
+      if (tok.kind === 'open') {
+        stack.push({
+          layer: curLayer,
+          fill: parent.fill,
+          fillRule: parent.fillRule,
+          stroke: parent.stroke,
+          dashed: parent.dashed,
+          inDefs: true,
+          collectedChildIds: [],
+        });
+      }
+      continue;
+    }
+
+    if (tok.tagName === 'use') {
+      const rawHref =
+        readXmlAttr(tok.attrs, 'href') ?? readXmlAttr(tok.attrs, 'xlink:href') ?? '';
+      const defId = rawHref.replace(/^#/, '').trim();
+      if (!defId) continue;
+
+      const vfInstOf = readXmlAttr(tok.attrs, 'data-vf-instance-of');
+      const sourceId =
+        vfInstOf ?? (defId.startsWith('vf-motif-') ? defId.slice('vf-motif-'.length) : defId);
+      const defItems = defsById.get(defId) ?? defsById.get(sourceId);
+      if (!prototypeMap.has(sourceId) && defItems && defItems.length > 0) {
+        if (defItems.length === 1) {
+          const protoEnt: GeometryEntity = {
+            ...defItems[0],
+            id: sourceId,
+            parentId: '__proto__',
+            layer: curLayer,
+          };
+          entities.push(protoEnt);
+          prototypeMap.set(sourceId, protoEnt);
+        } else {
+          const childIds: string[] = [];
+          for (const item of defItems) {
+            const childEnt: GeometryEntity = {
+              ...item,
+              parentId: sourceId,
+            };
+            childIds.push(childEnt.id);
+            entities.push(childEnt);
+          }
+          const grpProto: GroupEntity = {
+            id: sourceId,
+            kind: 'group',
+            layer: curLayer,
+            parentId: '__proto__',
+            transform: identityMatrix(),
+            childIds,
+            semantic: { role: 'motif_master' },
+            manufacturing: {
+              layer: curLayer,
+              operationType: layerToOperationType(curLayer),
+            },
+          };
+          entities.push(grpProto);
+          prototypeMap.set(sourceId, grpProto);
+        }
+      }
+
+      if (prototypeMap.has(sourceId)) {
+        const useX = Number(readXmlAttr(tok.attrs, 'x') ?? 0) || 0;
+        const useY = Number(readXmlAttr(tok.attrs, 'y') ?? 0) || 0;
+        const txAttr = readXmlAttr(tok.attrs, 'transform');
+        const baseMat = txAttr ? parseSvgTransformAttr(txAttr) : identityMatrix();
+        const transform =
+          useX !== 0 || useY !== 0
+            ? multiplyMatrices(baseMat, translationMatrix(useX, useY))
+            : baseMat;
+        const mirrored =
+          readXmlAttr(tok.attrs, 'data-vf-mirrored') === 'true' ||
+          matrixHasOddReflection(transform);
+        const tileRaw = readXmlAttr(tok.attrs, 'data-vf-tile');
+        const tileParts = tileRaw ? tileRaw.split(',').map(Number) : [];
+        const inst: InstanceEntity = {
+          id: genId('inst'),
+          kind: 'instance',
+          layer: curLayer,
+          sourceId,
+          transform,
+          mirrored,
+          tileRow: Number.isFinite(tileParts[0]) ? tileParts[0] : undefined,
+          tileCol: Number.isFinite(tileParts[1]) ? tileParts[1] : undefined,
+          semantic: { role: 'motif_instance' },
+          manufacturing: {
+            layer: curLayer,
+            operationType: layerToOperationType(curLayer),
+          },
+        };
+        attachToParentOrRoot(inst);
+      }
+      continue;
+    }
+
     if (tok.tagName === 'g') {
       const gid = readXmlAttr(tok.attrs, 'id');
-      const dataLayer = readXmlAttr(tok.attrs, 'data-vf-layer');
-      const nextLayer = gid
-        ? normalizeImportedLayer(gid)
-        : dataLayer
-          ? normalizeImportedLayer(dataLayer)
-          : curLayer;
+      const dataLayer = readXmlAttr(tok.attrs, 'data-vf-layer') ?? readXmlAttr(tok.attrs, 'inkscape:label');
+      const nextLayer = parent.inDefs
+        ? curLayer
+        : gid
+          ? normalizeImportedLayer(gid)
+          : dataLayer
+            ? normalizeImportedLayer(dataLayer)
+            : curLayer;
       const fill = readXmlAttr(tok.attrs, 'fill') ?? parent.fill;
       const fillRule =
         (readXmlAttr(tok.attrs, 'fill-rule') as 'evenodd' | 'nonzero' | null) ?? parent.fillRule;
@@ -2236,6 +2745,20 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
       const dashed = dashStr ? dashStr !== 'none' : parent.dashed;
 
       if (tok.kind === 'self') continue;
+
+      if (parent.inDefs) {
+        stack.push({
+          layer: nextLayer,
+          fill,
+          fillRule,
+          stroke,
+          dashed,
+          inDefs: true,
+          defGroupId: gid ?? parent.defGroupId,
+          collectedChildIds: [],
+        });
+        continue;
+      }
 
       const vfGroup = readXmlAttr(tok.attrs, 'data-vf-group');
       const vfInstOf = readXmlAttr(tok.attrs, 'data-vf-instance-of');
@@ -2298,6 +2821,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
       continue;
     }
 
+    const elemId = readXmlAttr(tok.attrs, 'id');
     const fill = readXmlAttr(tok.attrs, 'fill') ?? parent.fill;
     const fillRule =
       (readXmlAttr(tok.attrs, 'fill-rule') as 'evenodd' | 'nonzero' | null) ?? parent.fillRule;
@@ -2345,7 +2869,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
           },
           manufacturing: mfg,
         };
-        attachToParentOrRoot(ent);
+        attachToParentOrRoot(ent, elemId);
       }
     } else if (tok.tagName === 'ellipse') {
       const cx = Number(readXmlAttr(tok.attrs, 'cx') ?? 0);
@@ -2365,7 +2889,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
             semantic: { ...(isTypography ? { isTypography: true } : {}) },
             manufacturing: mfg,
           };
-          attachToParentOrRoot(ent);
+          attachToParentOrRoot(ent, elemId);
         } else {
           const ent: EllipseEntity = {
             id: genId('ell'),
@@ -2380,7 +2904,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
             semantic: { ...(isTypography ? { isTypography: true } : {}) },
             manufacturing: mfg,
           };
-          attachToParentOrRoot(ent);
+          attachToParentOrRoot(ent, elemId);
         }
       }
     } else if (tok.tagName === 'line') {
@@ -2399,7 +2923,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
           semantic: { role: 'score', ...(dashed ? { dashed: true } : {}) },
           manufacturing: mfg,
         };
-        attachToParentOrRoot(ent);
+        attachToParentOrRoot(ent, elemId);
       }
     } else if (tok.tagName === 'rect') {
       const x = Number(readXmlAttr(tok.attrs, 'x') ?? 0);
@@ -2421,7 +2945,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
         });
         if (contour) {
           if (baseTx) contour.transform = baseTx;
-          attachToParentOrRoot(contour);
+          attachToParentOrRoot(contour, elemId);
         }
       }
     } else if (tok.tagName === 'polygon' || tok.tagName === 'polyline') {
@@ -2443,7 +2967,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
       });
       if (contour) {
         if (baseTx) contour.transform = baseTx;
-        attachToParentOrRoot(contour);
+        attachToParentOrRoot(contour, elemId);
       }
     } else if (tok.tagName === 'path') {
       const d = readXmlAttr(tok.attrs, 'd');
@@ -2474,7 +2998,7 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
           },
           manufacturing: mfg,
         };
-        attachToParentOrRoot(contour);
+        attachToParentOrRoot(contour, elemId);
       } else {
         const parentId = genId(glyphText !== null ? 'glyph' : 'cmp');
         const subEntities: ContourEntity[] = subs.map((sp, idx) => ({
@@ -2514,17 +3038,65 @@ export function importSvgToVectorDocument(svgXml: string): VectorDocument {
                 semantic: { role: 'compound', ...(isTypography ? { isTypography: true } : {}) },
                 manufacturing: mfg,
               };
-        attachToParentOrRoot(ent);
+        attachToParentOrRoot(ent, elemId);
       }
     }
+  }
+
+  let normalizedEntities = entities;
+  if (needsUnitRescale) {
+    const scaleOnly: Matrix2D = [userScaleX, 0, 0, userScaleY, 0, 0];
+    const rootShiftX = -vbMinX * userScaleX;
+    const rootShiftY = -vbMinY * userScaleY;
+    const rootScaleAndShift: Matrix2D = [userScaleX, 0, 0, userScaleY, rootShiftX, rootShiftY];
+    normalizedEntities = entities.map((ent) => {
+      const isRoot = !ent.parentId;
+      if (ent.kind === 'group') {
+        const m0 = ent.transform;
+        return {
+          ...ent,
+          transform: [
+            m0[0],
+            m0[1],
+            m0[2],
+            m0[3],
+            m0[4] * userScaleX + (isRoot ? rootShiftX : 0),
+            m0[5] * userScaleY + (isRoot ? rootShiftY : 0),
+          ],
+        };
+      }
+      if (ent.kind === 'instance') {
+        const m0 = ent.transform;
+        return {
+          ...ent,
+          transform: [
+            m0[0],
+            m0[1],
+            m0[2],
+            m0[3],
+            m0[4] * userScaleX + rootShiftX,
+            m0[5] * userScaleY + rootShiftY,
+          ],
+        };
+      }
+      const primMat = isRoot ? rootScaleAndShift : scaleOnly;
+      const scaled = transformPrimitiveEntity(ent, primMat);
+      if (ent.transform) {
+        const m0 = ent.transform;
+        scaled.transform = [m0[0], m0[1], m0[2], m0[3], m0[4] * userScaleX, m0[5] * userScaleY];
+      }
+      return scaled;
+    });
   }
 
   return buildVectorDocument({
     widthMm,
     heightMm,
     decimals: 3,
-    entities,
-    metadata: {},
+    entities: normalizedEntities,
+    metadata: {
+      originalUnits: wLen?.unit ?? hLen?.unit ?? 'px',
+    },
   });
 }
 

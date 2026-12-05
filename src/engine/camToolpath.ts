@@ -134,6 +134,13 @@ export interface SheetCamPlan {
   gcode: string;
 }
 
+interface ShapeBbox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
 interface ParsedShape {
   id: string;
   layer: CamPassLayer;
@@ -145,7 +152,28 @@ interface ParsedShape {
   r: number;
   nestingDepth: number;
   areaMm2: number;
+  bbox: ShapeBbox;
   nominalSegments?: ContourSegment[];
+}
+
+function computePointsBbox(pts: Point[]): ShapeBbox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+}
+
+function aabbGapDist(a: ShapeBbox, b: ShapeBbox): number {
+  const dx = Math.max(0, a.minX - b.maxX, b.minX - a.maxX);
+  const dy = Math.max(0, a.minY - b.maxY, b.minY - a.maxY);
+  return Math.hypot(dx, dy);
 }
 
 function signedArea(pts: Point[]): number {
@@ -260,7 +288,7 @@ function contourSegmentsToToolpathSegments(segments: ContourSegment[]): Toolpath
         );
       }
     } else if (seg.kind === 'quadratic_bezier') {
-      const pts = sampleQuadraticBezierPoints(seg.from, seg.cp, seg.to, 12);
+      const pts = [seg.from, ...sampleQuadraticBezierPoints(seg, 12)];
       for (let i = 0; i < pts.length - 1; i++) {
         const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
         if (len >= 1e-5) {
@@ -275,7 +303,7 @@ function contourSegmentsToToolpathSegments(segments: ContourSegment[]): Toolpath
         }
       }
     } else if (seg.kind === 'cubic_bezier') {
-      const pts = sampleCubicBezierPoints(seg.from, seg.cp1, seg.cp2, seg.to, 14);
+      const pts = [seg.from, ...sampleCubicBezierPoints(seg, 14)];
       for (let i = 0; i < pts.length - 1; i++) {
         const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
         if (len >= 1e-5) {
@@ -300,7 +328,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
   let shapeSeq = 0;
 
   const pushContour = (ent: ContourEntity, layer: CamPassLayer) => {
-    const rawPts = sampleContourToPoints(ent.segments, ent.closed, 14);
+    const rawPts = sampleContourToPoints(ent, 14);
     const pts = dedupeConsecutive(rawPts);
     if ((ent.closed && pts.length >= 3) || (!ent.closed && pts.length >= 2)) {
       shapeSeq++;
@@ -315,6 +343,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
         r: 0,
         nestingDepth: 0,
         areaMm2: ent.closed ? polyArea(pts) : 0,
+        bbox: computePointsBbox(pts),
         nominalSegments: ent.segments,
       });
     }
@@ -336,23 +365,31 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: ent.r,
           nestingDepth: 0,
           areaMm2: Math.PI * ent.r * ent.r,
+          bbox: {
+            minX: ent.cx - ent.r,
+            minY: ent.cy - ent.r,
+            maxX: ent.cx + ent.r,
+            maxY: ent.cy + ent.r,
+          },
         });
       }
     } else if (ent.kind === 'line') {
       const len = Math.hypot(ent.to.x - ent.from.x, ent.to.y - ent.from.y);
       if (len >= 1e-4) {
         shapeSeq++;
+        const pts = [ent.from, ent.to];
         shapes.push({
           id: `shape-${shapeSeq}`,
           layer,
           isClosed: false,
           isCircle: false,
-          pts: [ent.from, ent.to],
+          pts,
           cx: 0,
           cy: 0,
           r: 0,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [{ kind: 'line', from: ent.from, to: ent.to }],
         });
       }
@@ -383,11 +420,18 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: ent.r,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [seg],
         });
       }
     } else if (ent.kind === 'quadratic_bezier') {
-      const pts = dedupeConsecutive(sampleQuadraticBezierPoints(ent.from, ent.cp, ent.to, 14));
+      const pts = dedupeConsecutive([
+        ent.from,
+        ...sampleQuadraticBezierPoints(
+          { kind: 'quadratic_bezier', from: ent.from, cp: ent.cp, to: ent.to },
+          14,
+        ),
+      ]);
       if (pts.length >= 2) {
         shapeSeq++;
         shapes.push({
@@ -401,11 +445,18 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: 0,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [{ kind: 'quadratic_bezier', from: ent.from, cp: ent.cp, to: ent.to }],
         });
       }
     } else if (ent.kind === 'cubic_bezier') {
-      const pts = dedupeConsecutive(sampleCubicBezierPoints(ent.from, ent.cp1, ent.cp2, ent.to, 14));
+      const pts = dedupeConsecutive([
+        ent.from,
+        ...sampleCubicBezierPoints(
+          { kind: 'cubic_bezier', from: ent.from, cp1: ent.cp1, cp2: ent.cp2, to: ent.to },
+          14,
+        ),
+      ]);
       if (pts.length >= 2) {
         shapeSeq++;
         shapes.push({
@@ -419,6 +470,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
           r: 0,
           nestingDepth: 0,
           areaMm2: 0,
+          bbox: computePointsBbox(pts),
           nominalSegments: [
             { kind: 'cubic_bezier', from: ent.from, cp1: ent.cp1, cp2: ent.cp2, to: ent.to },
           ],
@@ -449,6 +501,7 @@ function documentToParsedShapes(doc: VectorDocument): ParsedShape[] {
         r: (ent.rx + ent.ry) * 0.5,
         nestingDepth: 0,
         areaMm2: Math.PI * ent.rx * ent.ry,
+        bbox: computePointsBbox(pts),
       });
     } else if (ent.kind === 'contour') {
       pushContour(ent, layer);
@@ -891,7 +944,7 @@ function nnTwoOptOrder(ops: CamOperation[], startPos: Point): CamOperation[] {
     cur = chosen.exitPt;
   }
 
-  if (ordered.length >= 4) {
+  if (ordered.length >= 4 && ordered.length <= 80) {
     const tourLen = (seq: CamOperation[]) => {
       let d = Math.hypot(seq[0].piercePt.x - startPos.x, seq[0].piercePt.y - startPos.y);
       for (let k = 0; k < seq.length - 1; k++) {
@@ -902,10 +955,13 @@ function nnTwoOptOrder(ops: CamOperation[], startPos: Point): CamOperation[] {
       }
       return d;
     };
+    const maxPasses = ordered.length <= 42 ? 12 : 2;
     let bestD = tourLen(ordered);
     let improved = true;
-    while (improved) {
+    let pass = 0;
+    while (improved && pass < maxPasses) {
       improved = false;
+      pass++;
       for (let i = 0; i < ordered.length - 1; i++) {
         for (let j = i + 2; j <= ordered.length; j++) {
           const cand = [
@@ -980,7 +1036,14 @@ export function planSheetCamToolpathFromDocument(
     if (s.pts.length > 0) {
       const probe = s.pts[0];
       s.nestingDepth = innerShapes.filter(
-        (other) => other !== s && other.areaMm2 > s.areaMm2 && pointInPolygon(probe, other.pts),
+        (other) =>
+          other !== s &&
+          other.areaMm2 > s.areaMm2 &&
+          probe.x >= other.bbox.minX &&
+          probe.x <= other.bbox.maxX &&
+          probe.y >= other.bbox.minY &&
+          probe.y <= other.bbox.maxY &&
+          pointInPolygon(probe, other.pts),
       ).length;
     }
   }
@@ -1303,13 +1366,14 @@ export function planSheetCamToolpathFromDocument(
     operations = [...orderedScore, ...orderedInner, ...orderedOuter];
   }
 
-  // Thin web / bridge check between distinct closed cut shapes
+  // Thin web / bridge check between distinct closed cut shapes (with O(1) AABB pre-culling)
   const cutShapes = shapes.filter((s) => s.layer !== 'centerlines_score' && s.isClosed && s.pts.length >= 3);
   let thinBridgeCount = 0;
   for (let i = 0; i < cutShapes.length; i++) {
+    const sa = cutShapes[i];
     for (let j = i + 1; j < cutShapes.length; j++) {
-      const sa = cutShapes[i];
       const sb = cutShapes[j];
+      if (aabbGapDist(sa.bbox, sb.bbox) >= minBridgeMm) continue;
       const bridge = minBridgeBetweenShapes(sa, sb);
       if (bridge.dist > 0.05 && bridge.dist < minBridgeMm) {
         thinBridgeCount++;

@@ -217,6 +217,8 @@ export interface VectorizeOptions {
   contourFilter?: ContourFilterMode;
   /** Optional guarded similarity-clustering pass for rotated/translated repeated motifs. */
   normalizeRepeatedShapes?: boolean;
+  /** Optional deterministic advisory text/font candidate matcher (never replaces artwork). */
+  fontMatchEnabled?: boolean;
   /** Optional source file metadata captured during image ingestion. */
   sourceMetadata?: Partial<SourceRasterMetadata>;
   /** Preserve native high-resolution pixels without downsampling (default true). */
@@ -357,4 +359,8 @@ export interface CncVectorResult {
   contourDocument?: VectorDocument | null;
   sourceDiagnostic?: SourceQualityDiagnostic;
   tilingSummary?: TilingSummary;
+  patternReport?: import('./patternReconstruction').PatternReconstructionReport;
+  fontMatches?: import('./textFontMatcher').TextFontMatchReport;
+  sourceKind?: 'raster' | 'svg_vector' | 'dxf_vector' | 'pdf_vector' | 'pdf_raster';
+  isVectorPassThrough?: boolean;
 }

@@ -16,6 +16,7 @@ import {
   mergeCollinearSegments,
   mergeParallelStrokePaths,
   normalizeRepeatedShapes,
+  type PatternReconstructionReport,
   pruneSkeletonSpurs,
   removeSelfIntersections,
   simplifySmallGlyphEps,
@@ -26,6 +27,7 @@ import {
   snapSharpApexIntersections,
   weldCornerVertices,
 } from './cadGeometry';
+import { detectTextRegionsAndFontMatches } from './textFontMatcher';
 import { validateCamManufacturabilityFromDocument } from './camValidator';
 import {
   buildColorDistanceField,
@@ -1018,6 +1020,7 @@ export function enforceSlotArcTangency(
   pEnd: Point,
   r: number,
   arcLen?: number,
+  arcRawPts?: Point[],
 ): { pStart: Point; pEnd: Point; rTan: number } {
   if (inSeg && inSeg.length >= 2 && outSeg && outSeg.length >= 2) {
     const pIn0 = inSeg[inSeg.length - 2];
@@ -1041,13 +1044,30 @@ export function enforceSlotArcTangency(
         const signedGap = (pOut0.x - pIn1.x) * nx + (pOut0.y - pIn1.y) * ny;
         const wallGap = Math.abs(signedGap);
         const halfGap = wallGap * 0.5;
+        let maxFwdFromIn1 = halfGap;
+        if (arcRawPts && arcRawPts.length >= 3) {
+          maxFwdFromIn1 = -Infinity;
+          for (const p of arcRawPts) {
+            const proj = (p.x - pIn1.x) * ux1 + (p.y - pIn1.y) * uy1;
+            if (proj > maxFwdFromIn1) maxFwdFromIn1 = proj;
+          }
+        }
+        const tMean = ((pOut0.x - pIn1.x) * ux1 + (pOut0.y - pIn1.y) * uy1) * 0.5;
+        const observedCapBulge = maxFwdFromIn1 - tMean;
+        const isTrueSemicircleBulge =
+          !arcRawPts || arcRawPts.length < 3 || observedCapBulge >= halfGap * 0.72;
         const isSlotSemicircle =
           wallGap > 4 &&
           Math.abs(r - halfGap) <= wallGap * 0.35 &&
-          (arcLen === undefined || arcLen <= 1.25 * Math.PI * r);
+          (arcLen === undefined || arcLen <= 1.25 * Math.PI * r) &&
+          isTrueSemicircleBulge;
         if (isSlotSemicircle) {
           const rTan = halfGap;
-          const tProj = ((pOut0.x - pIn1.x) * ux1 + (pOut0.y - pIn1.y) * uy1) * 0.5;
+          // Anchor base so semicircle apex (tProj + rTan) never over-extends past the observed raster tip
+          const tProj =
+            arcRawPts && arcRawPts.length >= 3
+              ? Math.max(tMean - 1.5, Math.min(tMean, maxFwdFromIn1 - rTan))
+              : tMean;
           const newStart: Point = { x: pIn1.x + tProj * ux1, y: pIn1.y + tProj * uy1 };
           const signN = signedGap >= 0 ? 1 : -1;
           const newEnd: Point = {
@@ -1266,10 +1286,20 @@ function fitCubicBezierSingle(
 
   const chord = Math.hypot(p3.x - p0.x, p3.y - p0.y);
   const eps = 1e-6 * chord;
-  if (alpha1 < eps || alpha2 < eps || alpha1 > chord * 1.4 || alpha2 > chord * 1.4) {
+  if (alpha1 < eps || alpha2 < eps) {
     const fallback = chord / 3;
     alpha1 = fallback;
     alpha2 = fallback;
+  } else if (alpha1 > chord * 1.35 || alpha2 > chord * 1.35) {
+    if (alpha1 <= chord * 2.0 && alpha2 <= chord * 2.0) {
+      const clampScale = (chord * 1.1) / Math.max(alpha1, alpha2);
+      alpha1 = Math.max(chord * 0.12, alpha1 * clampScale);
+      alpha2 = Math.max(chord * 0.12, alpha2 * clampScale);
+    } else {
+      const fallback = chord / 3;
+      alpha1 = fallback;
+      alpha2 = fallback;
+    }
   }
 
   let cp1 = { x: p0.x + tHat1.x * alpha1, y: p0.y + tHat1.y * alpha1 };
@@ -2379,7 +2409,8 @@ function buildPathWithArcs(
     const span = arcSpans[idx];
     const inSeg = straightPieces[idx];
     const outSeg = idx + 1 < straightPieces.length ? straightPieces[idx + 1] : tailPoly;
-    const arcLen = perimeter(ptsWork.slice(span.startIdx, span.endIdx + 1), false);
+    const arcRawPts = ptsWork.slice(span.startIdx, span.endIdx + 1);
+    const arcLen = perimeter(arcRawPts, false);
     const pStartRaw = ptsWork[span.startIdx];
     const pEndRaw = ptsWork[span.endIdx];
     let tan = enforceSlotArcTangency(
@@ -2389,6 +2420,7 @@ function buildPathWithArcs(
       pEndRaw,
       span.r,
       arcLen,
+      arcRawPts,
     );
     const slotApplied =
       Math.hypot(tan.pStart.x - pStartRaw.x, tan.pStart.y - pStartRaw.y) > 1e-4 ||
@@ -2784,6 +2816,7 @@ function vectorizePolygonalFretworkMode(
   filteredNoiseCount: number;
   autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null;
   hollowTextDetected: boolean;
+  patternReport?: PatternReconstructionReport;
 } {
   const { loops, filteredNoiseCount: initialFiltered } = extractOrderedContainmentLoops(
     preprocessed,
@@ -2932,7 +2965,7 @@ function vectorizePolygonalFretworkMode(
         let snappedFromMm: number | undefined;
         if (snapHoleDiameters && !isOuter) {
           const snapped = snapMetricHoleDiameter(rMm, 0.15);
-          if (snapped.snapped) snappedFromMm = rMm * 2;
+          if (snapped.snappedDiameterMm !== null) snappedFromMm = rMm * 2;
           rMm = snapped.radiusMm;
         }
         const circle: CncCircle = {
@@ -3022,13 +3055,18 @@ function vectorizePolygonalFretworkMode(
     let pocketPolys = pocketIndices.map((idx) => aligned[idx]);
 
     if (autoGridSnap) {
-      const grid = detectPeriodicGrid(
+      const rawGrid = detectPeriodicGrid(
         preprocessed.binaryMask,
         preprocessed.width,
         preprocessed.height,
-        scaleMm,
+        geomScaleMm,
       );
-      if (grid) {
+      if (rawGrid) {
+        const grid = {
+          ...rawGrid,
+          dxMm: rawGrid.dxPx * scaleMm,
+          dyMm: rawGrid.dyPx * scaleMm,
+        };
         autoGridDetected = {
           cols: grid.cols,
           rows: grid.rows,
@@ -3041,17 +3079,37 @@ function vectorizePolygonalFretworkMode(
       }
     }
 
+    var patternReport: PatternReconstructionReport | undefined;
     if (normalizeRepeated) {
+      let pocketReport: PatternReconstructionReport | undefined;
+      let outerReport: PatternReconstructionReport | undefined;
       if (pocketPolys.length >= 2) {
-        pocketPolys = normalizeRepeatedShapes(pocketPolys, {
+        const res = normalizeRepeatedShapes(pocketPolys, {
           upscaleFactor: preprocessed.upscaleFactor,
-        }).polys;
+          scaleMm,
+        });
+        pocketPolys = res.polys;
+        pocketReport = res.report;
       }
       if (outerPolys.length >= 2) {
-        outerPolys = normalizeRepeatedShapes(outerPolys, {
+        const res = normalizeRepeatedShapes(outerPolys, {
           upscaleFactor: preprocessed.upscaleFactor,
-        }).polys;
+          scaleMm,
+        });
+        outerPolys = res.polys;
+        outerReport = res.report;
       }
+      patternReport = {
+        enabled: true,
+        clusterCount: (pocketReport?.clusterCount ?? 0) + (outerReport?.clusterCount ?? 0),
+        replacedCount: (pocketReport?.replacedCount ?? 0) + (outerReport?.replacedCount ?? 0),
+        totalAnalyzedShapes: pocketPolys.length + outerPolys.length,
+        clusters: [...(outerReport?.clusters ?? []), ...(pocketReport?.clusters ?? [])],
+        rejectedCandidates: [
+          ...(outerReport?.rejectedCandidates ?? []),
+          ...(pocketReport?.rejectedCandidates ?? []),
+        ].slice(0, 24),
+      };
     }
 
     for (let oiIdx = 0; oiIdx < outerPolys.length; oiIdx++) {
@@ -3115,6 +3173,7 @@ function vectorizePolygonalFretworkMode(
     filteredNoiseCount,
     autoGridDetected,
     hollowTextDetected: hollowInfo.isHollowOutlined,
+    patternReport,
   };
 }
 
@@ -3260,7 +3319,7 @@ function vectorizeOrganicCurveMode(
         let snappedFromMm: number | undefined;
         if (snapHoleDiameters && !isOuter) {
           const snapped = snapMetricHoleDiameter(rMm, 0.15);
-          if (snapped.snapped) snappedFromMm = rMm * 2;
+          if (snapped.snappedDiameterMm !== null) snappedFromMm = rMm * 2;
           rMm = snapped.radiusMm;
         }
         const circle: CncCircle = {
@@ -4162,6 +4221,7 @@ export function vectorizeCncRaster(
   let paletteColors: string[] = [];
   let autoGridDetected: { cols: number; rows: number; dxMm: number; dyMm: number } | null = null;
   let hollowTextDetected = false;
+  let patternReport: PatternReconstructionReport | undefined;
   let cadSeq = 1;
 
   if (resolvedMode === 'contour_logo') {
@@ -4211,6 +4271,7 @@ export function vectorizeCncRaster(
     filteredNoiseCount = polyOut.filteredNoiseCount;
     autoGridDetected = polyOut.autoGridDetected;
     hollowTextDetected = polyOut.hollowTextDetected;
+    patternReport = polyOut.patternReport;
   } else {
     // Stage 2A (CAD Centerline): Toggleable Hollow / Outlined Double-Wall Typography handling
     const preLoopsOut = extractOrderedContainmentLoops(preprocessed, minAreaPx2, geomScaleMm);
@@ -4433,7 +4494,7 @@ export function vectorizeCncRaster(
             let snappedFromMm: number | undefined;
             if (snapHoleDiameters && !isOuter) {
               const snapped = snapMetricHoleDiameter(rMm, 0.15);
-              if (snapped.snapped) snappedFromMm = rMm * 2;
+              if (snapped.snappedDiameterMm !== null) snappedFromMm = rMm * 2;
               rMm = snapped.radiusMm;
             }
             const circle: CncCircle = {
@@ -4646,7 +4707,7 @@ export function vectorizeCncRaster(
             let snappedFromMm: number | undefined;
             if (snapHoleDiameters && !isOuter) {
               const snapped = snapMetricHoleDiameter(rMm, 0.15);
-              if (snapped.snapped) snappedFromMm = rMm * 2;
+              if (snapped.snappedDiameterMm !== null) snappedFromMm = rMm * 2;
               rMm = snapped.radiusMm;
             }
             const circle: CncCircle = {
@@ -4819,16 +4880,19 @@ export function vectorizeCncRaster(
         }
       }
 
-      for (const dashPts of collapsedDashes) {
-        const segs = pointsToContourSegments(dashPts, scaleMm, false);
-        const cnt = buildCanonicalContourEntity({
-          id: `cad-cl-${cadSeq++}`,
-          segments: segs,
-          closed: false,
-          layer: 'centerlines_score',
-          dashed: true,
-        });
-        if (cnt) rawCenterlines.push(cnt);
+      if (collapsedDashes.length > 0) {
+        const classifiedCollapsed = classifyDashedHiddenChains(collapsedDashes, geomScaleMm);
+        for (const item of classifiedCollapsed) {
+          const segs = pointsToContourSegments(item.pointsPx, scaleMm, false);
+          const cnt = buildCanonicalContourEntity({
+            id: `cad-cl-${cadSeq++}`,
+            segments: segs,
+            closed: false,
+            layer: 'centerlines_score',
+            dashed: item.dashed,
+          });
+          if (cnt) rawCenterlines.push(cnt);
+        }
       }
 
       const dedup = deduplicateCenterlineEntities(cadClosedContours, rawCenterlines, 0.02);
@@ -5050,6 +5114,9 @@ export function vectorizeCncRaster(
       });
       contourSvg = contourRes.svg;
       contourDocument = contourRes.document ?? null;
+      if (!patternReport && contourRes.patternReport) {
+        patternReport = contourRes.patternReport;
+      }
     } else {
       contourSvg = svg;
       contourDocument = document;
@@ -5069,6 +5136,10 @@ export function vectorizeCncRaster(
       contourDocument,
     };
   }
+
+  const fontMatches = !options._skipDualView
+    ? detectTextRegionsAndFontMatches(document, Boolean(options.fontMatchEnabled))
+    : undefined;
 
   const elapsedMs = performance.now() - t0;
 
@@ -5137,5 +5208,7 @@ export function vectorizeCncRaster(
       overlapPx: 0,
       deduplicatedContours: 0,
     },
+    patternReport,
+    fontMatches,
   };
 }

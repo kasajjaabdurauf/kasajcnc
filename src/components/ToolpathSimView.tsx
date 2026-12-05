@@ -8,7 +8,7 @@ import {
   SkipBack,
   SkipForward,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { CamPassLayer, SheetCamPlan, ToolpathSegment } from '../engine/camToolpath';
 
 interface ToolpathSimViewProps {
@@ -16,11 +16,15 @@ interface ToolpathSimViewProps {
   zoomPct: number;
 }
 
+type PathBucket = 'rapid' | 'lead' | 'score' | 'inner' | 'outer';
+
 interface TimelineStep {
   index: number;
   opSeq: number;
   layer: CamPassLayer;
+  bucket: PathBucket;
   seg: ToolpathSegment;
+  fullPath: string;
   cumStartS: number;
   cumEndS: number;
 }
@@ -36,6 +40,14 @@ interface HeadState {
 }
 
 const SPEED_OPTIONS = [0.1, 0.25, 0.5, 1, 2, 5] as const;
+
+function classifyBucket(seg: ToolpathSegment, layer: CamPassLayer): PathBucket {
+  if (seg.kind === 'rapid') return 'rapid';
+  if (seg.kind === 'lead_in' || seg.kind === 'lead_out' || seg.kind === 'overcut') return 'lead';
+  if (layer === 'centerlines_score') return 'score';
+  if (layer === 'inner_pockets') return 'inner';
+  return 'outer';
+}
 
 function segmentToSvgPath(seg: ToolpathSegment, t = 1): string {
   const frac = Math.max(0, Math.min(1, t));
@@ -86,6 +98,20 @@ function segmentToSvgPath(seg: ToolpathSegment, t = 1): string {
   return `M${seg.x1.toFixed(3)} ${seg.y1.toFixed(3)} L${ex.toFixed(3)} ${ey.toFixed(3)}`;
 }
 
+function findStepIndexAtTime(steps: TimelineStep[], timeS: number): number {
+  let lo = 0;
+  let hi = steps.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (timeS <= steps[mid].cumEndS) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return lo;
+}
+
 function interpolateHead(steps: TimelineStep[], timeS: number): HeadState | null {
   if (steps.length === 0) return null;
 
@@ -111,55 +137,41 @@ function interpolateHead(steps: TimelineStep[], timeS: number): HeadState | null
     };
   }
 
-  for (let i = 0; i < steps.length; i++) {
-    const st = steps[i];
-    if (timeS <= st.cumEndS || i === steps.length - 1) {
-      const span = Math.max(1e-5, st.cumEndS - st.cumStartS);
-      const t = Math.max(0, Math.min(1, (timeS - st.cumStartS) / span));
-      if (st.seg.cx !== undefined && st.seg.cy !== undefined) {
-        const r = Math.hypot(st.seg.x1 - st.seg.cx, st.seg.y1 - st.seg.cy);
-        const a1 = Math.atan2(st.seg.y1 - st.seg.cy, st.seg.x1 - st.seg.cx);
-        let dTheta: number;
-        if (Math.hypot(st.seg.x2 - st.seg.x1, st.seg.y2 - st.seg.y1) < 1e-3) {
-          dTheta = st.seg.cw ? Math.PI * 2 : -Math.PI * 2;
-        } else {
-          const a2 = Math.atan2(st.seg.y2 - st.seg.cy, st.seg.x2 - st.seg.cx);
-          dTheta = a2 - a1;
-          if (st.seg.cw && dTheta <= 0) dTheta += Math.PI * 2;
-          if (!st.seg.cw && dTheta >= 0) dTheta -= Math.PI * 2;
-        }
-        const a = a1 + dTheta * t;
-        return {
-          x: st.seg.cx + r * Math.cos(a),
-          y: st.seg.cy + r * Math.sin(a),
-          dirDeg: computeDir(st.seg, a),
-          activeKind: st.seg.kind,
-          activeLayer: st.layer,
-          opSeq: st.opSeq,
-          stepIndex: i,
-        };
-      }
-      return {
-        x: st.seg.x1 + (st.seg.x2 - st.seg.x1) * t,
-        y: st.seg.y1 + (st.seg.y2 - st.seg.y1) * t,
-        dirDeg: computeDir(st.seg),
-        activeKind: st.seg.kind,
-        activeLayer: st.layer,
-        opSeq: st.opSeq,
-        stepIndex: i,
-      };
+  const i = findStepIndexAtTime(steps, timeS);
+  const st = steps[i];
+  const span = Math.max(1e-5, st.cumEndS - st.cumStartS);
+  const t = Math.max(0, Math.min(1, (timeS - st.cumStartS) / span));
+  if (st.seg.cx !== undefined && st.seg.cy !== undefined) {
+    const r = Math.hypot(st.seg.x1 - st.seg.cx, st.seg.y1 - st.seg.cy);
+    const a1 = Math.atan2(st.seg.y1 - st.seg.cy, st.seg.x1 - st.seg.cx);
+    let dTheta: number;
+    if (Math.hypot(st.seg.x2 - st.seg.x1, st.seg.y2 - st.seg.y1) < 1e-3) {
+      dTheta = st.seg.cw ? Math.PI * 2 : -Math.PI * 2;
+    } else {
+      const a2 = Math.atan2(st.seg.y2 - st.seg.cy, st.seg.x2 - st.seg.cx);
+      dTheta = a2 - a1;
+      if (st.seg.cw && dTheta <= 0) dTheta += Math.PI * 2;
+      if (!st.seg.cw && dTheta >= 0) dTheta -= Math.PI * 2;
     }
+    const a = a1 + dTheta * t;
+    return {
+      x: st.seg.cx + r * Math.cos(a),
+      y: st.seg.cy + r * Math.sin(a),
+      dirDeg: computeDir(st.seg, a),
+      activeKind: st.seg.kind,
+      activeLayer: st.layer,
+      opSeq: st.opSeq,
+      stepIndex: i,
+    };
   }
-
-  const last = steps[steps.length - 1];
   return {
-    x: last.seg.x2,
-    y: last.seg.y2,
-    dirDeg: computeDir(last.seg),
-    activeKind: last.seg.kind,
-    activeLayer: last.layer,
-    opSeq: last.opSeq,
-    stepIndex: steps.length - 1,
+    x: st.seg.x1 + (st.seg.x2 - st.seg.x1) * t,
+    y: st.seg.y1 + (st.seg.y2 - st.seg.y1) * t,
+    dirDeg: computeDir(st.seg),
+    activeKind: st.seg.kind,
+    activeLayer: st.layer,
+    opSeq: st.opSeq,
+    stepIndex: i,
   };
 }
 
@@ -179,7 +191,7 @@ function formatCutOrderLabel(mode: SheetCamPlan['cutOrder']): string {
   return 'Score → Inner → Outer';
 }
 
-export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
+export const ToolpathSimView = memo(function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
   const [playing, setPlaying] = useState(false);
   const [speedMult, setSpeedMult] = useState<number>(1);
   const [progressPct, setProgressPct] = useState(100);
@@ -188,23 +200,52 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
   const [showSeqLabels, setShowSeqLabels] = useState(true);
   const [showGcodeDrawer, setShowGcodeDrawer] = useState(false);
 
-  const { steps, totalSimTimeS, opStepBounds } = useMemo(() => {
+  const { steps, totalSimTimeS, opStepBounds, ghostBuckets, nominalBatchPath } = useMemo(() => {
     const out: TimelineStep[] = [];
     const bounds = new Map<number, { startS: number; endS: number }>();
     const rapidMmPerS = Math.max(10, plan.rapidRateMmMin / 60);
     const cutMmPerS = Math.max(2, plan.feedRateMmMin / 60);
     const scoreMmPerS = Math.max(2, plan.scoreFeedRateMmMin / 60);
 
+    const ghost: Record<PathBucket, string[]> = {
+      rapid: [],
+      lead: [],
+      score: [],
+      inner: [],
+      outer: [],
+    };
+    const nomParts: string[] = [];
+
     let accS = 0;
     for (const op of plan.operations) {
+      if (op.nominalCircle) {
+        const { cx, cy, r } = op.nominalCircle;
+        nomParts.push(
+          `M${(cx - r).toFixed(3)} ${cy.toFixed(3)} A${r.toFixed(3)} ${r.toFixed(3)} 0 1 0 ${(cx + r).toFixed(3)} ${cy.toFixed(3)} A${r.toFixed(3)} ${r.toFixed(3)} 0 1 0 ${(cx - r).toFixed(3)} ${cy.toFixed(3)}`,
+        );
+      } else if (op.nominalPts.length >= 2) {
+        const pts = op.nominalPts;
+        let pStr = `M${pts[0].x.toFixed(3)} ${pts[0].y.toFixed(3)}`;
+        for (let k = 1; k < pts.length; k++) {
+          pStr += ` L${pts[k].x.toFixed(3)} ${pts[k].y.toFixed(3)}`;
+        }
+        if (op.isClosed) pStr += ' Z';
+        nomParts.push(pStr);
+      }
+
       const opStartS = accS;
       if (op.rapidFromPrev && op.rapidFromPrev.lengthMm > 1e-4) {
         const durS = Math.max(0.08, op.rapidFromPrev.lengthMm / rapidMmPerS);
+        const fullPath = segmentToSvgPath(op.rapidFromPrev, 1);
+        const bucket = classifyBucket(op.rapidFromPrev, op.layer);
+        if (fullPath) ghost[bucket].push(fullPath);
         out.push({
           index: out.length,
           opSeq: op.seq,
           layer: op.layer,
+          bucket,
           seg: op.rapidFromPrev,
+          fullPath,
           cumStartS: accS,
           cumEndS: accS + durS,
         });
@@ -216,11 +257,16 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
       for (const sg of segs) {
         const rate = sg.kind === 'rapid' ? rapidMmPerS : opRate;
         const durS = Math.max(0.05, sg.lengthMm / rate);
+        const fullPath = segmentToSvgPath(sg, 1);
+        const bucket = classifyBucket(sg, op.layer);
+        if (fullPath) ghost[bucket].push(fullPath);
         out.push({
           index: out.length,
           opSeq: op.seq,
           layer: op.layer,
+          bucket,
           seg: sg,
+          fullPath,
           cumStartS: accS,
           cumEndS: accS + durS,
         });
@@ -233,6 +279,14 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
       steps: out,
       totalSimTimeS: Math.max(0.1, accS),
       opStepBounds: bounds,
+      ghostBuckets: {
+        rapid: ghost.rapid.join(' '),
+        lead: ghost.lead.join(' '),
+        score: ghost.score.join(' '),
+        inner: ghost.inner.join(' '),
+        outer: ghost.outer.join(' '),
+      },
+      nominalBatchPath: nomParts.join(' '),
     };
   }, [plan]);
 
@@ -264,11 +318,70 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
   const currentTimeS = (progressPct / 100) * totalSimTimeS;
   const head = useMemo(() => interpolateHead(steps, currentTimeS), [steps, currentTimeS]);
 
+  // Count fully finished steps and find single active partial step cleanly in O(log N)
+  const { completedCount, activeStepIdx } = useMemo(() => {
+    if (steps.length === 0 || currentTimeS <= 0) {
+      return { completedCount: 0, activeStepIdx: -1 };
+    }
+    if (currentTimeS >= totalSimTimeS - 1e-6) {
+      return { completedCount: steps.length, activeStepIdx: -1 };
+    }
+    const idx = findStepIndexAtTime(steps, currentTimeS);
+    const st = steps[idx];
+    if (currentTimeS >= st.cumEndS) {
+      return { completedCount: idx + 1, activeStepIdx: -1 };
+    }
+    return {
+      completedCount: idx,
+      activeStepIdx: currentTimeS > st.cumStartS ? idx : -1,
+    };
+  }, [steps, currentTimeS, totalSimTimeS]);
+
+  // Only recompute completed bucket SVG strings when completedCount or plan changes (not every 60fps frame)
+  const completedBuckets = useMemo(() => {
+    if (completedCount === 0) {
+      return { rapid: '', lead: '', score: '', inner: '', outer: '' };
+    }
+    if (completedCount >= steps.length) {
+      return ghostBuckets;
+    }
+    const b: Record<PathBucket, string[]> = {
+      rapid: [],
+      lead: [],
+      score: [],
+      inner: [],
+      outer: [],
+    };
+    for (let i = 0; i < completedCount; i++) {
+      const st = steps[i];
+      if (st.fullPath) b[st.bucket].push(st.fullPath);
+    }
+    return {
+      rapid: b.rapid.join(' '),
+      lead: b.lead.join(' '),
+      score: b.score.join(' '),
+      inner: b.inner.join(' '),
+      outer: b.outer.join(' '),
+    };
+  }, [steps, completedCount, ghostBuckets]);
+
+  const activeSegmentPath = useMemo(() => {
+    if (activeStepIdx < 0) return null;
+    const st = steps[activeStepIdx];
+    if (!st || (st.seg.kind === 'rapid' && !showRapids)) return null;
+    const span = Math.max(1e-5, st.cumEndS - st.cumStartS);
+    const frac = Math.max(0, Math.min(1, (currentTimeS - st.cumStartS) / span));
+    const d = segmentToSvgPath(st.seg, frac);
+    if (!d) return null;
+    return { d, bucket: st.bucket };
+  }, [steps, activeStepIdx, currentTimeS, showRapids]);
+
   const handleStepForward = () => {
     if (steps.length === 0) return;
     setPlaying(false);
-    const nextStep = steps.find((st) => st.cumEndS > currentTimeS + 1e-4);
-    if (!nextStep) {
+    const idx = findStepIndexAtTime(steps, currentTimeS + 1e-4);
+    const nextStep = steps[idx];
+    if (!nextStep || currentTimeS + 1e-4 >= steps[steps.length - 1].cumEndS) {
       setProgressPct(100);
       return;
     }
@@ -278,12 +391,14 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
   const handleStepBack = () => {
     if (steps.length === 0) return;
     setPlaying(false);
+    let idx = findStepIndexAtTime(steps, currentTimeS);
     let targetTime = 0;
-    for (let i = steps.length - 1; i >= 0; i--) {
-      if (steps[i].cumStartS < currentTimeS - 1e-4) {
-        targetTime = steps[i].cumStartS;
+    while (idx >= 0) {
+      if (steps[idx].cumStartS < currentTimeS - 1e-4) {
+        targetTime = steps[idx].cumStartS;
         break;
       }
+      idx--;
     }
     setProgressPct(Math.max(0, (targetTime / totalSimTimeS) * 100));
   };
@@ -575,114 +690,155 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
                 strokeDasharray={`${strokeBase * 2} ${strokeBase * 2}`}
               />
 
-              {/* Nominal CAD Geometry */}
-              {showNominal &&
-                plan.operations.map((op) =>
-                  op.nominalCircle ? (
-                    <circle
-                      key={`nom-${op.id}`}
-                      cx={op.nominalCircle.cx}
-                      cy={op.nominalCircle.cy}
-                      r={op.nominalCircle.r}
-                      fill="none"
-                      stroke="#9CA3AF"
-                      strokeWidth={strokeBase * 0.6}
-                      strokeDasharray={`${strokeBase * 1.4} ${strokeBase * 1.4}`}
-                    />
-                  ) : op.nominalPts.length >= 2 ? (
-                    op.isClosed ? (
-                      <polygon
-                        key={`nom-${op.id}`}
-                        points={op.nominalPts.map((p) => `${p.x},${p.y}`).join(' ')}
-                        fill="none"
-                        stroke="#9CA3AF"
-                        strokeWidth={strokeBase * 0.6}
-                        strokeDasharray={`${strokeBase * 1.4} ${strokeBase * 1.4}`}
-                      />
-                    ) : (
-                      <polyline
-                        key={`nom-${op.id}`}
-                        points={op.nominalPts.map((p) => `${p.x},${p.y}`).join(' ')}
-                        fill="none"
-                        stroke="#9CA3AF"
-                        strokeWidth={strokeBase * 0.6}
-                        strokeDasharray={`${strokeBase * 1.4} ${strokeBase * 1.4}`}
-                      />
-                    )
-                  ) : null,
-                )}
+              {/* Nominal CAD Geometry (single batched SVG path) */}
+              {showNominal && nominalBatchPath && (
+                <path
+                  d={nominalBatchPath}
+                  fill="none"
+                  stroke="#9CA3AF"
+                  strokeWidth={strokeBase * 0.6}
+                  strokeDasharray={`${strokeBase * 1.4} ${strokeBase * 1.4}`}
+                />
+              )}
 
-              {/* Ghost Full-Preview Layer (upcoming toolpaths in subtle ink) */}
-              {steps.map((st) => {
-                if (st.seg.kind === 'rapid' && !showRapids) return null;
-                const d = segmentToSvgPath(st.seg, 1);
-                if (!d) return null;
-                const strokeCol =
-                  st.seg.kind === 'rapid'
-                    ? '#94A3B8'
-                    : st.seg.kind === 'lead_in' || st.seg.kind === 'lead_out' || st.seg.kind === 'overcut'
-                      ? '#D97706'
-                      : layerColor(st.layer);
-                return (
-                  <path
-                    key={`ghost-${st.index}`}
-                    d={d}
-                    fill="none"
-                    stroke={strokeCol}
-                    strokeWidth={st.seg.kind === 'rapid' ? strokeBase * 0.55 : strokeBase * 0.9}
-                    strokeDasharray={
-                      st.seg.kind === 'rapid'
-                        ? `${strokeBase * 2} ${strokeBase * 1.6}`
-                        : st.seg.kind === 'lead_in' || st.seg.kind === 'lead_out'
-                          ? `${strokeBase * 1.1} ${strokeBase * 0.9}`
-                          : undefined
-                    }
-                    opacity={0.2}
-                  />
-                );
-              })}
+              {/* Ghost Full-Preview Layer (batched by stroke style) */}
+              {showRapids && ghostBuckets.rapid && (
+                <path
+                  d={ghostBuckets.rapid}
+                  fill="none"
+                  stroke="#94A3B8"
+                  strokeWidth={strokeBase * 0.55}
+                  strokeDasharray={`${strokeBase * 2} ${strokeBase * 1.6}`}
+                  opacity={0.2}
+                />
+              )}
+              {ghostBuckets.lead && (
+                <path
+                  d={ghostBuckets.lead}
+                  fill="none"
+                  stroke="#D97706"
+                  strokeWidth={strokeBase * 0.9}
+                  strokeDasharray={`${strokeBase * 1.1} ${strokeBase * 0.9}`}
+                  opacity={0.2}
+                />
+              )}
+              {ghostBuckets.score && (
+                <path
+                  d={ghostBuckets.score}
+                  fill="none"
+                  stroke="#16A34A"
+                  strokeWidth={strokeBase * 0.9}
+                  opacity={0.2}
+                />
+              )}
+              {ghostBuckets.inner && (
+                <path
+                  d={ghostBuckets.inner}
+                  fill="none"
+                  stroke="#2563EB"
+                  strokeWidth={strokeBase * 0.9}
+                  opacity={0.2}
+                />
+              )}
+              {ghostBuckets.outer && (
+                <path
+                  d={ghostBuckets.outer}
+                  fill="none"
+                  stroke="#DC2626"
+                  strokeWidth={strokeBase * 0.9}
+                  opacity={0.2}
+                />
+              )}
 
-              {/* Executed / Progressively Interpolated Segments */}
-              {steps.map((st) => {
-                if (st.seg.kind === 'rapid' && !showRapids) return null;
-                if (currentTimeS <= st.cumStartS) return null;
+              {/* Executed Completed Segments (batched into at most 5 static paths) */}
+              {showRapids && completedBuckets.rapid && (
+                <path
+                  d={completedBuckets.rapid}
+                  fill="none"
+                  stroke="#64748B"
+                  strokeWidth={strokeBase * 0.7}
+                  strokeDasharray={`${strokeBase * 2} ${strokeBase * 1.5}`}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={0.88}
+                />
+              )}
+              {completedBuckets.lead && (
+                <path
+                  d={completedBuckets.lead}
+                  fill="none"
+                  stroke="#D97706"
+                  strokeWidth={strokeBase * 1.25}
+                  strokeDasharray={`${strokeBase * 1.2} ${strokeBase * 0.8}`}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              {completedBuckets.score && (
+                <path
+                  d={completedBuckets.score}
+                  fill="none"
+                  stroke="#16A34A"
+                  strokeWidth={strokeBase * 1.25}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              {completedBuckets.inner && (
+                <path
+                  d={completedBuckets.inner}
+                  fill="none"
+                  stroke="#2563EB"
+                  strokeWidth={strokeBase * 1.25}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              {completedBuckets.outer && (
+                <path
+                  d={completedBuckets.outer}
+                  fill="none"
+                  stroke="#DC2626"
+                  strokeWidth={strokeBase * 1.25}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
 
-                const span = Math.max(1e-5, st.cumEndS - st.cumStartS);
-                const frac = currentTimeS >= st.cumEndS ? 1 : (currentTimeS - st.cumStartS) / span;
-                const d = segmentToSvgPath(st.seg, frac);
-                if (!d) return null;
+              {/* Single Currently Animating Segment */}
+              {activeSegmentPath && (
+                <path
+                  d={activeSegmentPath.d}
+                  fill="none"
+                  stroke={
+                    activeSegmentPath.bucket === 'rapid'
+                      ? '#64748B'
+                      : activeSegmentPath.bucket === 'lead'
+                        ? '#D97706'
+                        : activeSegmentPath.bucket === 'score'
+                          ? '#16A34A'
+                          : activeSegmentPath.bucket === 'inner'
+                            ? '#2563EB'
+                            : '#DC2626'
+                  }
+                  strokeWidth={activeSegmentPath.bucket === 'rapid' ? strokeBase * 0.7 : strokeBase * 1.25}
+                  strokeDasharray={
+                    activeSegmentPath.bucket === 'rapid'
+                      ? `${strokeBase * 2} ${strokeBase * 1.5}`
+                      : activeSegmentPath.bucket === 'lead'
+                        ? `${strokeBase * 1.2} ${strokeBase * 0.8}`
+                        : undefined
+                  }
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={activeSegmentPath.bucket === 'rapid' ? 0.88 : 1}
+                />
+              )}
 
-                const strokeCol =
-                  st.seg.kind === 'rapid'
-                    ? '#64748B'
-                    : st.seg.kind === 'lead_in' || st.seg.kind === 'lead_out' || st.seg.kind === 'overcut'
-                      ? '#D97706'
-                      : layerColor(st.layer);
-
-                return (
-                  <path
-                    key={`exec-${st.index}`}
-                    d={d}
-                    fill="none"
-                    stroke={strokeCol}
-                    strokeWidth={st.seg.kind === 'rapid' ? strokeBase * 0.7 : strokeBase * 1.25}
-                    strokeDasharray={
-                      st.seg.kind === 'rapid'
-                        ? `${strokeBase * 2} ${strokeBase * 1.5}`
-                        : st.seg.kind === 'lead_in' || st.seg.kind === 'lead_out'
-                          ? `${strokeBase * 1.2} ${strokeBase * 0.8}`
-                          : undefined
-                    }
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    opacity={st.seg.kind === 'rapid' ? 0.88 : 1}
-                  />
-                );
-              })}
-
-              {/* Pierce Markers & Cut Sequence Numbers */}
+              {/* Pierce Markers & Cut Sequence Numbers (cap seq labels automatically when very dense to avoid DOM lag) */}
               {plan.operations.map((op) => {
                 const isOpActive = head?.opSeq === op.seq;
+                const renderLabel = showSeqLabels && (plan.operations.length <= 140 || isOpActive);
                 return (
                   <g key={`pierce-${op.id}`}>
                     <circle
@@ -693,7 +849,7 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
                       stroke="#FFFFFF"
                       strokeWidth={strokeBase * 0.4}
                     />
-                    {showSeqLabels && (
+                    {renderLabel && (
                       <text
                         x={op.piercePt.x + strokeBase * 1.9}
                         y={op.piercePt.y - strokeBase * 1.2}
@@ -827,4 +983,4 @@ export function ToolpathSimView({ plan, zoomPct }: ToolpathSimViewProps) {
       </div>
     </div>
   );
-}
+});
